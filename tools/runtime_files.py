@@ -206,6 +206,7 @@ def stage_runtime(release, dest):
 
     credits = dest / "Credits"
     shutil.copy2(ROOT / "LICENSE", credits)
+    shutil.copy2(ROOT / "third_party/libwebp-COPYING.txt", credits)
     for name in CREDITS:
         shutil.copy2(ROOT / f"tools/{name}.md", credits)
     stb = ROOT / "third_party/stb_image.h"

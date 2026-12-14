@@ -61,6 +61,14 @@ int attribution(Painter& p, float width, float height, const HudStats& s) {
             }
         }
     }
+    if (s.usSurvey || s.nycSurvey) {
+        Text federal = s.bay ? "Mapterhorn" : "USDA NAIP / USGS 3DEP / Mapterhorn";
+        Text local = s.nycSurvey ? "(c) City of New York / NYC OTI" : Text{};
+        if (!row(federal, local)) {
+            row(federal);
+            row(local);
+        }
+    }
     bool creditRadiance = s.radiance;
     constexpr Text vnl = "Source: EOG, Colorado School of Mines.";
     if (!s.bay && (s.vectorTiles || s.nightRoads)) {
@@ -162,7 +170,7 @@ void streaming(Painter& p, const HudStats& s, float x, float y, bool compact) {
     }
     if (s.debug == 3) {
         p.right(x, y + 18,
-                format("CACHE %d/%d    QUEUE %d    UP %d    ERR %llu", s.resident, capacity, s.queued,
+                format("CACHE %d/%d    QUEUE %d    UP %d    ERR %llu", s.resident, totalSlots, s.queued,
                        s.uploads, static_cast<unsigned long long>(s.failures)),
                 compact ? 10.5f : 11.5f, mist, .36f);
     }

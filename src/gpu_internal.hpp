@@ -77,7 +77,7 @@ enum RenderPass {
 inline constexpr auto shaderStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-inline constexpr uint32_t descriptorCount = 58;
+inline constexpr uint32_t descriptorCount = 60;
 inline constexpr uint32_t weatherSide = 384;
 inline constexpr uint32_t vaporSide = 128;
 inline constexpr uint32_t oceanSide = 256, oceanBands = 4;
@@ -146,7 +146,7 @@ struct Slot {
     VkDescriptorSet bindings{};
     VkQueryPool query{};
     bool measured{};
-    Buffer uniforms, patch, overlay, pages, staging, lightning;
+    Buffer uniforms, patch, overlay, pages, surveys, staging, lightning;
     Buffer cityMap, cityStaging,deckInstances,facadeInstances,streetLighting;
     Buffer quayInstances, bankInstances, pedestrianInstances, nightInstances;
     uint32_t nightCount{};

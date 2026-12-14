@@ -92,7 +92,7 @@ bool ParkSurvey::contains(Geo at) {
 void ParkSurvey::apply(TilePixels& tile) const {
     if (terrain.empty() || !overlaps(tile.key) || tile.heights.size() != 256 * 256)
         return;
-    auto [zoom, i, j] = tile.key;
+    auto [zoom, i, j, layer] = tile.key;
     double step = 360. / (256 << zoom);
     double start = (step * (256 * i + .5) - 180. - lon) * east;
     for (int y = 0; y < 256; y++) {

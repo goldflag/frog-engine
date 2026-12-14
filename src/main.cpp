@@ -669,7 +669,8 @@ int run(const Options& o, SDL_Window* window) {
         }
         TileStatus stream;
         if (tiles) {
-            tiles->tick(requestCamera, w, h, !heights.empty(), dt, preload, !bay.empty());
+            tiles->tick(requestCamera, w, h, !heights.empty(), dt, preload, !bay.empty(),
+                        terrain.surface(geographic(requestCamera.eye)));
             stream = tiles->stats();
             flight.followTerrain();
         }
@@ -753,7 +754,7 @@ int run(const Options& o, SDL_Window* window) {
         uniforms.stream.y = float(stream.resident);
         uniforms.stream.w = flight.clouds ? 1.f : 0.f;
         stormLight(uniforms,flight.worldTime);
-        surfaceResolution(uniforms, ui.env.waves, flight.worldTime);
+        surfaceResolution(uniforms, ui.env.waves, flight.worldTime, terrain.surface(geographic(cam.eye)));
         auto patches = visiblePatches(uniforms, o.cull);
         // The FPS indicator measures presentations only. Still captures have no display refresh.
         auto geo = geographic(cam.eye);
@@ -780,8 +781,8 @@ int run(const Options& o, SDL_Window* window) {
             .paused = flight.paused,
             .tourSeconds = flight.time,
             .creditsOnly = !flight.showHud && !ui.searching(),
-            .swiss = !heights.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
-                     std::abs(geo.lon - centerLon) < 9,
+            .swiss = stream.swiss || (!heights.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
+                     std::abs(geo.lon - centerLon) < 9),
             .bay = !bay.empty() && geo.alt < 420000. && std::abs(geo.lat - bayLat) < 3. &&
                    std::abs(geo.lon - bayLon) < 4.,
             .forest = o.trees && uniforms.site.w > 0 && geo.alt < 12000.,
@@ -810,6 +811,8 @@ int run(const Options& o, SDL_Window* window) {
             .oceanColour = oceanColour,
             .coastalSurvey = stream.coastalSurvey,
             .opticalDepth = stream.opticalDepth,
+            .usSurvey = stream.us,
+            .nycSurvey = stream.nyc,
             .vectorTiles = city.matched,
             .buildings = city.buildings,
             .trees = city.trees,
@@ -899,7 +902,7 @@ int run(const Options& o, SDL_Window* window) {
         auto s = tiles->stats();
         std::printf("Tiles: %d/%d requested resident | %d/%d slots | %llu loaded, %llu evicted | %llu "
                     "cached, %llu downloads, %llu bytes, %llu failures\n",
-                    s.matched, s.wanted, s.resident, capacity, (unsigned long long)s.loaded,
+                    s.matched, s.wanted, s.resident, totalSlots, (unsigned long long)s.loaded,
                     (unsigned long long)s.evictions, (unsigned long long)s.io.hits,
                     (unsigned long long)s.io.downloads, (unsigned long long)s.io.bytes,
                     (unsigned long long)s.io.failures);

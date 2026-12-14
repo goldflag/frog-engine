@@ -103,23 +103,25 @@ void structure(uint idx, bool mainPass, bool shadowPass) {
 }
 float footing(vec2 p, float dist, bool inspectSlope, out vec2 slope) {
     slope = vec2(0.);
-    if (frame.site.w == 1.)
-        return bayHeight(p, 0.);
+    vec2 angle = (p - frame.site.xy) / vec2(frame.site.z, 6371000.);
+    if (frame.site.w == 1.) {
+        float h = bayHeight(p,0.);
+        return mix(h,regionalHeight(angle,dist,h),smoothstep(.5,3.,h));
+    }
     if (frame.site.w == 2.) {
         float h = textureLod(heights, p / frame.world.x + .5, max(0., log2(max(1., dist) / 7800.))).r;
         float f = swissWeight(p, dist);
         if (f > 0.)
             h = mix(h, textureLod(detailHeight, p / 24576. + .5, max(0., log2(max(1., dist) / 2400.))).r, f);
-        return h * 65535.;
+        return regionalHeight(angle,dist,h*65535.);
     }
-    vec2 angle = (p - frame.site.xy) / vec2(frame.site.z, 6371000.);
     if(frame.site.w==4.){
         vec2 chart=chartLocation(angle);
         if(alpsWeight(chart)>=1.){
             float h=textureLod(heights,chart/frame.world.x+.5,max(0.,log2(max(1.,dist)/7800.))).r;
             float w=swissWeight(chart,dist);
             if(w>0.)h=mix(h,textureLod(detailHeight,chart/24576.+.5,max(0.,log2(max(1.,dist)/2400.))).r,w);
-            return h*65535.;
+            return regionalHeight(angle,dist,h*65535.);
         }
     }
     if (frame.stream.y == 0.)
@@ -148,7 +150,8 @@ float footing(vec2 p, float dist, bool inspectSlope, out vec2 slope) {
     }
     if (weight > .06 && frame.site.w!=4.)
         return -100.;
-    return riverbed(angle,dist,h + (weight>0.?weight*textureLod(earthDEM,mapUV(angle),0.).r*65535.:0.));
+    h += weight>0. ? weight*textureLod(earthDEM,mapUV(angle),0.).r*65535. : 0.;
+    return riverbed(angle,dist,regionalHeight(angle,dist,h));
 }
 float baseHeight(vec2 p, float dist) {
     vec2 slope;

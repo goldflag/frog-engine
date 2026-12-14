@@ -68,7 +68,7 @@ Try **6** for the 32-second descent, **7** to follow the lakes into Milan and **
 
 Press **F** to find a city or paste coordinates such as `35.361, 138.727`. Use the arrows to choose a result. Press **Enter** to arrive at 14:30 local solar time or at your manually selected hour. **Shift+Enter** keeps the sun fixed relative to Earth. Try `London, Canada` to narrow a search by country. The [local index](tools/places.md) covers 7,342 cities and towns plus built-in destinations including `Coit Tower`, `Golden Gate Bridge` and `181 Fremont`.
 
-Interactive sessions fetch visible satellite, elevation and [vector pages](tools/vector_tiles.md) from EOX, AWS and OpenFreeMap over HTTPS. Those providers receive tile coordinates. Search stays local. The optional [airport weather feed](tools/weather.md) downloads a global file from NOAA. An offline flight can use the globe, regional charts, starter tiles, five city packs and previous downloads. Away from those areas the terrain can be much coarser.
+Interactive sessions fetch visible satellite, elevation and [vector pages](tools/vector_tiles.md) from EOX, AWS and OpenFreeMap over HTTPS. Close views in the U.S. and Switzerland also stream [regional imagery and terrain](tools/tiles.md#regional-surveys) from USGS, NYC via ArcGIS, swisstopo and Mapterhorn as available. Providers receive the requested map coordinates. Search stays local. The optional [airport weather feed](tools/weather.md) downloads a global file from NOAA. An offline flight can use the globe, regional charts, starter tiles, five city packs and previous downloads. Away from those areas the terrain can be much coarser.
 
 ## Controls
 
@@ -107,7 +107,7 @@ Interactive sessions fetch visible satellite, elevation and [vector pages](tools
 
 ## Build from source
 
-Use a C++20 compiler, CMake 3.24+, Ninja, SDL 3.4+, a Vulkan 1.3 SDK with `glslc`, Python 3, curl and [uv](https://docs.astral.sh/uv/). The viewer uses WinHTTP on Windows and libcurl 7.66+ on macOS and Linux. Generated data, SDKs and packages stay out of Git.
+Use C and C++20 compilers, CMake 3.24+, Ninja, SDL 3.4+, a Vulkan 1.3 SDK with `glslc`, Python 3, curl and [uv](https://docs.astral.sh/uv/). The viewer uses WinHTTP on Windows and libcurl 7.66+ on macOS and Linux. CMake downloads the checksum-pinned libwebp 1.6.0 source on first configuration and links the decoder statically. For an offline build, pass `-DFETCHCONTENT_SOURCE_DIR_LIBWEBP=/absolute/path/to/libwebp-1.6.0` to CMake with an extracted source tree. Generated data, SDKs and packages stay out of Git.
 
 ### Apple Silicon
 
@@ -263,7 +263,7 @@ With the SDK and dependencies already installed, building the Release `frog` tar
 
 The [renderer](src/gpu.cpp) projects an analytical globe from space. Below 420 km, a camera-relative [terrain mesh](shaders/terrain.vert) blends into the globe with up to eleven nested levels, a reversed depth buffer and one indexed draw for visible patches. [Surface lighting](shaders/terrain.frag) combines imagery, elevation, slope shading and procedurally generated rock grain. The [atmosphere](shaders/atmosphere.glsl) models molecular and aerosol scattering, ozone, volumetric cloud, mist and aerial perspective. The default June sun path can be replaced by a [dated solar track](src/ephemeris.cpp).
 
-[Tile selection](src/tiles.cpp) uses screen footprint, altitude and view direction to request up to 112 Web Mercator tiles at zoom levels 6–13. Two [I/O workers](src/tile_io.cpp) prioritise disk hits and cancel stale requests. Up to 32 decoded or in-flight tiles use a queue with a 12 MiB decoded-pixel limit. The resident cache has 160 slots, 60 MiB each on CPU and GPU. The viewer uploads at most three pairs per frame. Missing or rejected tiles leave a coarser layer visible. The writable disk budget defaults to 1 GiB. See the [tile format and limits](tools/tiles.md).
+[Tile selection](src/tiles.cpp) requests up to 112 global pairs at zooms 6–15. [Regional surveys](src/regional_tiles.cpp) add up to 68 aerial images and 52 elevation tiles based on view direction, screen size and height above ground. Two [I/O workers](src/tile_io.cpp) prioritise disk hits and cancel stale requests. Up to 32 decoded or in-flight tiles use a queue with a 16 MiB decoded-pixel limit. The resident cache has 288 slots, up to 106 MiB each on CPU and GPU. The viewer uploads at most three tiles per frame. Missing or rejected tiles leave a coarser layer visible. The writable disk budget defaults to 1 GiB. See the [tile format and limits](tools/tiles.md).
 
 ### Streamed districts and water
 

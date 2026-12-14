@@ -74,12 +74,16 @@ double globalHeight(std::span<const uint16_t> grid, Geo at) {
     return std::lerp(row(j), row(j + 1), y - j);
 }
 double Terrain::surface(Geo at, double distance) const {
+    auto refined = [&](double h) { return pages ? pages->refine(at, distance, h) : h; };
     auto graded=[&](double h){return airfields?airfields->height(at,distance,h):h;};
     if (!bay.empty()) {
         auto p = bayChart(at);
         double edge = std::max(std::abs(p.x), std::abs(p.z));
         if (edge < 12200.) {
             double h = elevation(bay, p.x, p.z, bayExtent) * .1;
+            // Preserve the graded shoreline, submerged areas and the surveyed outcrops.
+            if (h > .5)
+                h = std::lerp(h, refined(h), smooth(.5, 3., h));
             if (!survey.empty())
                 h = surveyHeight(survey, p.x, p.z, h);
             if (p.x > -7200. && p.x < -7020. && p.z > 1330. && p.z < 1720.)
@@ -89,7 +93,7 @@ double Terrain::surface(Geo at, double distance) const {
             double base = globalHeight(planet, at);
             if (pages)
                 base = pages->sample(at, distance, base);
-            return graded(std::lerp(h, base, smooth(10800., 12200., edge)));
+            return graded(std::lerp(h, refined(base), smooth(10800., 12200., edge)));
         }
     }
     Vec3 p = chart(at);
@@ -100,14 +104,16 @@ double Terrain::surface(Geo at, double distance) const {
         base = globalHeight(planet, at);
         if (pages)
             base = pages->sample(at, distance, base);
-        if (outer == 1)
+        if (outer == 1) {
+            base = refined(base);
             return graded(objects ? objects->ground(at,base,distance) : base);
+        }
     }
     double fine =
         detail.empty() ? 0. : (1. - smooth(9900., 12000., edge)) * (1. - smooth(9000., 20000., distance));
     double coarse = elevation(heights, p.x, p.z);
     if (fine > 0.)
         coarse = std::lerp(coarse, elevation(detail, p.x, p.z, detailExtent), fine);
-    return graded(std::lerp(coarse, base, outer));
+    return graded(refined(std::lerp(coarse, base, outer)));
 }
 } // namespace frog

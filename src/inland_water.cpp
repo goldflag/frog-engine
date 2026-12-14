@@ -189,7 +189,8 @@ void resolveLakes(std::span<const CityEntry> entries, const Terrain& terrain, Wa
             for(unsigned k=0;k<lake.count;k++){
                 auto at=lake.probes[k];
                 double base=globalHeight(terrain.planet,at);
-                heights[k]=float(terrain.pages->sample(at,0.,base));
+                base=terrain.pages->sample(at,0.,base);
+                heights[k]=float(terrain.pages->refine(at,0.,base));
             }
             // Trees, buildings and bridges introduce a long positive
             // tail. A lower quantile also rejects isolated low returns.

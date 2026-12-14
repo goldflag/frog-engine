@@ -1,5 +1,5 @@
 #version 450
-#include "pages.glsl"
+#include "regional.glsl"
 #include "relief_grid.glsl"
 
 // One group per row, three consecutive terrain cells per lane. The
@@ -27,7 +27,7 @@ float reliefHeight(vec2 offset,float pitch) {
     }
     // Fade away from missing terrain, without casting a coarse globe
     // pixel onto a shoreline resolved in the local map.
-    return h;
+    return regionalRelief(angle,length(offset),pitch*.59,vec4(h,0.,0.,0.),false).x;
 }
 vec2 higher(vec2 a,vec2 b) {
     return a.x>b.x?a:b;

@@ -1,4 +1,6 @@
 #include "tile_io.hpp"
+#include "regional_tiles.hpp"
+#include <src/webp/decode.h>
 #include "regions.hpp"
 #include "city_stream.hpp"
 #include "park_survey.hpp"
@@ -200,15 +202,19 @@ constexpr size_t maxJobs = 512;
 constexpr size_t maxVectorBody = 4 * 1024 * 1024;
 constexpr size_t maxBody = 512 * 1024;
 constexpr size_t headerSize = 28;
+constexpr size_t maxReliefBody = 1024 * 1024;
 
 bool valid(TileKey k) {
-    return k.z >= 6 && k.z <= 15 && k.x >= 0 && k.x < (1 << k.z) && k.y >= 0 && k.y < (1 << k.z);
+    if (k.z < 6 || k.z > aerialMax || k.x < 0 || k.x >= (1 << k.z) || k.y < 0 || k.y >= (1 << k.z))
+        return false;
+    return k.layer == TileLayer::Base ? k.z <= 15 : surveySource(k) != SurveySource::None;
 }
 
 struct Hash {
     size_t operator()(TileKey k) const {
         // Nearby tiles share rows. Mix before indexing even a power-of-two bucket count.
-        uint64_t packed = (uint64_t(k.z) << 30) | (uint64_t(k.x) << 15) | uint32_t(k.y);
+        uint64_t packed =
+            (uint64_t(k.layer) << 46) | (uint64_t(k.z) << 40) | (uint64_t(k.x) << 20) | uint32_t(k.y);
         return (uint64_t(packed) * 0x9e3779b97f4a7c15ull) >> 32;
     }
 };
@@ -256,7 +262,7 @@ class UrbanGround {
             bytes.clear();
     }
     void apply(TilePixels& page) const {
-        auto [z,x,y] = page.key;
+        auto [z, x, y, layer] = page.key;
         if (bytes.empty() || z < 10 || z > 15 || page.heights.size()!=256*256)
             return;
         const float step = 8.f / float(1 << (z-10));
@@ -294,14 +300,47 @@ class UrbanGround {
 };
 
 bool decode(Span jpg, Span png, TilePixels& out, Surveys) {
+    if (out.key.layer == TileLayer::Elevation) {
+        // Reject animations, lossy WebP and oversized images before decoding.
+        WebPBitstreamFeatures info{};
+        if (!jpg.empty() || png.empty() || png.size() > maxReliefBody ||
+            WebPGetFeatures(png.data(), png.size(), &info) != VP8_STATUS_OK || info.width != reliefWidth ||
+            info.height != reliefWidth || info.has_animation || info.format != 2)
+            return false;
+        Bytes rgb(3 * reliefPixels);
+        if (!WebPDecodeRGBInto(png.data(), png.size(), rgb.data(), rgb.size(), 3 * reliefWidth))
+            return false;
+        out.heights.resize(reliefPixels);
+        // The separate R16 array uses eighths of a metre (range 0–8191 m).
+        for (int i = 0; i < reliefPixels; ++i) {
+            int m = rgb[3 * i] * 256 + rgb[3 * i + 1] - 32768;
+            out.heights[i] = uint16_t(std::clamp(8 * m + (rgb[3 * i + 2] + 16) / 32, 0, 65535));
+        }
+        return true;
+    }
     // EOX can return indexed PNG over the ocean, including for .jpg requests.
     auto isPng = [](Span s) {
         return s.size() >= 32 && read32(s.data()) == 0x474e5089u &&
                read32(s.data() + s.size() - 8) == 0x444e4549u;
     };
+    // ArcGIS ImageServer can append a zlib-compressed one-bit coverage
+    // mask and a little-endian JPEG length. Validate both before decoding.
+    std::array<uint8_t, 256 * 256 / 8> mask;
+    bool hasMask = false;
+    if (out.key.layer == TileLayer::Aerial && jpg.size() >= 8 && jpg[0] == 0xff &&
+        !(jpg[jpg.size() - 2] == 0xff && jpg.back() == 0xd9)) {
+        size_t len = read32(jpg.data() + jpg.size() - 4);
+        if (len < 4 || len >= jpg.size() - 4 ||
+            stbi_zlib_decode_buffer(reinterpret_cast<char*>(mask.data()), int(mask.size()),
+                                    reinterpret_cast<const char*>(jpg.data() + len),
+                                    int(jpg.size() - len - 4)) != int(mask.size()))
+            return false;
+        jpg = jpg.first(len);
+        hasMask = true;
+    }
     bool isJpeg = jpg.size() >= 4 && jpg[0] == 0xff && jpg[1] == 0xd8 && jpg[jpg.size() - 2] == 0xff &&
                   jpg.back() == 0xd9;
-    if ((!isJpeg && !isPng(jpg)) || !isPng(png))
+    if ((!isJpeg && !isPng(jpg)) || (out.key.layer == TileLayer::Aerial ? !png.empty() : !isPng(png)))
         return false;
     auto image = [](Span data, int channels) {
         int w{}, h{};
@@ -311,11 +350,24 @@ bool decode(Span jpg, Span png, TilePixels& out, Surveys) {
             pixels.reset();
         return pixels;
     };
-    auto terrain = image(png, STBI_rgb);
     auto photo = image(jpg, STBI_rgb_alpha);
-    if (!terrain || !photo)
+    if (!photo)
         return false;
     out.rgba.assign(photo.get(), photo.get() + 256 * 256 * 4);
+    if (out.key.layer == TileLayer::Aerial) {
+        // Black fill outside a survey must not obscure a valid parent.
+        unsigned covered = 0;
+        for (size_t i = 0; i < out.rgba.size(); i += 4) {
+            if (hasMask ? !(mask[i / 32] & (0x80 >> ((i / 4) & 7)))
+                        : std::max({out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]}) < 5)
+                out.rgba[i + 3] = 0;
+            covered += out.rgba[i + 3] != 0;
+        }
+        return covered > 0;
+    }
+    auto terrain = image(png, STBI_rgb);
+    if (!terrain)
+        return false;
     out.heights.resize(256 * 256);
     const auto* p = terrain.get();
     for (auto& height : out.heights) {
@@ -675,14 +727,26 @@ class Cache {
     };
     fs::path root;
     bool vectors{};
-    uint32_t magic() const { return vectors ? 0x31305646u : 0x31304746u; } // FV01 / FG01
-    const char* suffix() const { return vectors ? ".city" : ".frog"; }
+    uint32_t magic(TileKey key) const {
+        if (key.layer == TileLayer::Aerial)
+            return 0x31304146u; // FA01
+        if (key.layer == TileLayer::Elevation)
+            return 0x31304546u; // FE01
+        return vectors ? 0x31305646u : 0x31304746u;
+    }
+    const char* suffix(TileLayer layer) const {
+        if (layer == TileLayer::Aerial)
+            return ".aerial";
+        if (layer == TileLayer::Elevation)
+            return ".dem";
+        return vectors ? ".city" : ".frog";
+    }
     uint64_t limit, used{};
     std::mutex indexMutex; // Never acquired on the render thread.
     std::unordered_map<TileKey, Entry, Hash> entries;
 
     fs::path path(TileKey k) const {
-        return root / std::to_string(k.z) / std::to_string(k.x) / (std::to_string(k.y) + suffix());
+        return root / std::to_string(k.z) / std::to_string(k.x) / (std::to_string(k.y) + suffix(k.layer));
     }
 
     // Trim a batch rather than sorting the index on each new tile.
@@ -733,15 +797,20 @@ class Cache {
             const fs::path& p = it->path();
             if (it.depth() < 2) {
                 int n = number(p.filename());
-                if (it.depth() == 0 ? n < 6 || n > 15 : n < 0 || n >= (1 << 15))
+                if (it.depth() == 0 ? n < 6 || n > aerialMax : n < 0 || n >= (1 << aerialMax))
                     it.disable_recursion_pending();
                 continue;
             }
             it.disable_recursion_pending();
-            if (p.extension() != suffix())
+            TileLayer layer = TileLayer::Base;
+            if (!vectors && p.extension() == ".aerial")
+                layer = TileLayer::Aerial;
+            if (!vectors && p.extension() == ".dem")
+                layer = TileLayer::Elevation;
+            if (p.extension() != suffix(layer))
                 continue;
             TileKey key{number(p.parent_path().parent_path().filename()), number(p.parent_path().filename()),
-                        number(p.stem())};
+                        number(p.stem()), layer};
             std::error_code fileError;
             if (!valid(key) || path(key) != p || !fs::is_regular_file(it->symlink_status(fileError)))
                 continue;
@@ -775,9 +844,12 @@ class Cache {
         const auto* p = bytes.data();
         Span payload = Span(bytes).subspan(headerSize);
         const uint32_t jpg = read32(p + 16), png = read32(p + 20);
-        if (read32(p) != magic() || read32(p + 4) != uint32_t(out.key.z) ||
+        if (read32(p) != magic(out.key) || read32(p + 4) != uint32_t(out.key.z) ||
             read32(p + 8) != uint32_t(out.key.x) || read32(p + 12) != uint32_t(out.key.y) ||
-            jpg > (vectors ? maxVectorBody : maxBody) || png > (vectors ? 0 : maxBody) ||
+            jpg > (vectors ? maxVectorBody : maxBody) ||
+            png > (vectors                                 ? 0
+                   : out.key.layer == TileLayer::Elevation ? maxReliefBody
+                                                           : maxBody) ||
             jpg + png != payload.size() || read32(p + 24) != checksum(payload) ||
             !decode(payload.first(jpg), payload.subspan(jpg), out, survey))
             return Lookup::Corrupt;
@@ -802,7 +874,7 @@ class Cache {
             return;
         Bytes data(size);
         auto* p = data.data();
-        write32(p, magic());
+        write32(p, magic(key));
         write32(p + 4, key.z);
         write32(p + 8, key.x);
         write32(p + 12, key.y);
@@ -841,8 +913,15 @@ class Cache {
 
 // One client per worker, retaining the TLS sessions for all sources. Each response
 // has a strict size limit. A server asking for less traffic slows down all requests.
-constexpr const char* hosts[] = {"tiles.maps.eox.at", "elevation-tiles-prod.s3.amazonaws.com",
-                                 "tiles.openfreemap.org","aviationweather.gov"};
+constexpr const char* hosts[] = {"tiles.maps.eox.at",     "elevation-tiles-prod.s3.amazonaws.com",
+                                 "tiles.openfreemap.org", "aviationweather.gov",
+                                 "wmts.geo.admin.ch",     "imagery.nationalmap.gov",
+                                 "tiles.mapterhorn.com",  "tiles.arcgis.com"};
+size_t responseLimit(int source) {
+    if (source == 6)
+        return maxReliefBody;
+    return source == 2 || source == 3 ? maxVectorBody : maxBody;
+}
 
 #ifdef _WIN32
 struct HttpCloser {
@@ -898,7 +977,7 @@ class Client {
         while (!cancelled && Clock::now() < until) {
             DWORD n{};
             if (!WinHttpReadData(request.get(), buffer.data(), DWORD(buffer.size()), &n) ||
-                data.size() + n > (source >= 2 ? maxVectorBody : maxBody))
+                data.size() + n > responseLimit(source))
                 return 0;
             if (!n)
                 return 200;
@@ -961,7 +1040,7 @@ class Client {
             return 0;
         std::string url = std::string("https://") + hosts[source] + path;
         curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
-        Response body{data, source >= 2 ? maxVectorBody : maxBody};
+        Response body{data, responseLimit(source)};
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, source == 2 && path != "/planet" ? compressed : nullptr);
         curl_easy_setopt(handle, CURLOPT_MAXFILESIZE, long(body.limit));
         curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body);
@@ -1033,6 +1112,12 @@ Transfer fetch(Payload& tile, Client* client, Cache& cache, Cache& seed, const s
         result.status = client->get(2, prefix + z + "/" + x + "/" + y + ".pbf", jpg, cancelled);
         if (result.status == 404)
             prefix.clear();
+    } else if (tile.key.layer == TileLayer::Elevation) {
+        result.status = client->get(6, "/" + z + "/" + x + "/" + y + ".webp", png, cancelled);
+    } else if (tile.key.layer == TileLayer::Aerial) {
+        auto source = surveySource(tile.key);
+        int host = source == SurveySource::Swiss ? 4 : source == SurveySource::NewYork ? 7 : 5;
+        result.status = client->get(host, aerialPath(tile.key, source), jpg, cancelled);
     } else {
         const std::string photo = "/wmts/1.0.0/s2cloudless_3857/default/g/" + z + "/" + y + "/" + x + ".jpg";
         const std::string dem = "/terrarium/" + z + "/" + x + "/" + y + ".png";
@@ -1182,12 +1267,15 @@ template <class Payload> struct TileReader<Payload>::Impl {
                     result = fetch(tile, canDownload ? &*client : nullptr, cache, seed, worker.cancel,
                                    {manhattan.page(key), canopy.page(key)});
                 if constexpr (!vectors) {
-                    grade.apply(tile);
-                    coast.apply(tile);
-                    if (!tile.coastalSurvey)
-                        banks.apply(tile, true);
+                    if (key.layer == TileLayer::Base) {
+                        grade.apply(tile);
+                        coast.apply(tile);
+                        if (!tile.coastalSurvey)
+                            banks.apply(tile, true);
+                    }
                 }
-                if(!local && (result.lookup == Lookup::Hit || result.downloaded))
+                if (!local && key.layer == TileLayer::Base &&
+                    (result.lookup == Lookup::Hit || result.downloaded))
                     park.apply(tile);
             } catch (const std::exception&) {
                 // Handle local I/O failures as a missing tile. Its parent stays visible.
@@ -1231,7 +1319,10 @@ template <class Payload> struct TileReader<Payload>::Impl {
                 auto& retry = retries[key];
                 if (canDownload)
                     retry.tries = std::min(6, retry.tries + 1);
-                retry.until = std::max(pauseUntil, Clock::now() + (online ? 1s * (1 << retry.tries) : 30s));
+                auto delay = online ? 1s * (1 << retry.tries) : 30s;
+                if (key.layer != TileLayer::Base && (result.status == 404 || result.status == 200))
+                    delay = 10min;
+                retry.until = std::max(pauseUntil, Clock::now() + delay);
             }
         }
     }
@@ -1249,7 +1340,10 @@ template <class Payload> void TileReader<Payload>::request(std::span<const TileK
     wanted.reserve(std::min(maxJobs, missing.size()));
     jobs.reserve(std::min(maxJobs, missing.size()));
     for (auto key : missing) {
-        bool pyramid = valid(key) && (!Impl::vectors || key.z==int(cityZoom) || key.z==int(skylineZoom) || lightLevel(key.z));
+        bool pyramid =
+            valid(key) &&
+            (!Impl::vectors || (key.layer == TileLayer::Base &&
+                                (key.z == int(cityZoom) || key.z == int(skylineZoom) || lightLevel(key.z))));
         if ((pyramid || (Impl::vectors && impl->radiance.contains(key))) && wanted.insert(key).second)
             jobs.push_back(key);
         if (jobs.size() == maxJobs)

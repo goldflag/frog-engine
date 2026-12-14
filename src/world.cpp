@@ -203,7 +203,7 @@ static int innerRing(const Frame& frame) {
     return first;
 }
 
-void surfaceResolution(Frame& frame, bool waves, double seconds) {
+void surfaceResolution(Frame& frame, bool waves, double seconds, double ground) {
     // Only resolve metre and sub-metre relief at low altitude. The extra
     // near rings collapse exactly like the outer rings at their LOD limit.
     auto fade = [](float x) {
@@ -212,7 +212,7 @@ void surfaceResolution(Frame& frame, bool waves, double seconds) {
     };
     auto& ocean = frame.ocean;
     ocean.x = waves ? fade((5600.f - frame.eye.y) / 2600.f) * fade((frame.globe.x-.12f)/.15f) : 0.f;
-    ocean.y = std::clamp((frame.eye.y - 14.f) * .014f, 0.f, finestStep * 4);
+    ocean.y = std::clamp((frame.eye.y - float(ground) - 14.f) * .014f, 0.f, finestStep * 4);
     ocean.z = finestStep * (1 << innerRing(frame));
     ocean.w = float(std::remainder(seconds, 1024.));
 }

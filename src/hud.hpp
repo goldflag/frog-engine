@@ -38,6 +38,7 @@ struct HudStats {
     bool clouds{true};
     std::string_view weather{}, station{};
     bool nightRoads{}, radiance{}, oceanColour{}, coastalSurvey{}, opticalDepth{};
+    bool usSurvey{}, nycSurvey{};
     unsigned vectorTiles{}, buildings{}, trees{};
     bool traveling{};
     const Place* destination{};

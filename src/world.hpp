@@ -73,6 +73,8 @@ struct HeightLayer {
     using Pixel = std::array<uint8_t, 3>;
     virtual std::optional<Pixel> waterSample(Geo) const { return std::nullopt; }
     virtual double sample(Geo at, double distance, double base) const = 0;
+    // A local survey can refine either a streamed surface or a resident chart.
+    virtual double refine(Geo, double, double base) const { return base; }
     virtual ~HeightLayer() = default;
 };
 struct ObjectHit {
@@ -190,7 +192,7 @@ struct Frame {
     Float4 beamDirection() const { return celestial.z > 0.f ? moon : sun; }
 };
 static_assert(offsetof(Frame, camera) == 720);
-void surfaceResolution(Frame&, bool waves, double seconds);
+void surfaceResolution(Frame&, bool waves, double seconds, double ground = 0.);
 void reproject(Frame& current, const Frame& previous, uint32_t number);
 Frame frameOf(const Camera&, uint32_t width, uint32_t height, double time, double hour, float exposure,
               int debug, const SolarTrack* track = nullptr);

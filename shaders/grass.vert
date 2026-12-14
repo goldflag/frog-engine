@@ -35,7 +35,7 @@ Habitat habitat(vec2 angle, float dist) {
         vec3 mask = textureLod(sampler2D(groundMask, bayLinear), st, 0.).rgb;
         vec2 road = textureLod(sampler2D(streets, bayLinear), st, 0.).rg * 25.5;
         vec3 photo = textureLod(sampler2D(bayPhoto, bayLinear), st, 0.).rgb;
-        return bayGrass(photo, mask, road.x - 12.8, road.y);
+        return bayGrass(regionalPhoto(angle,dist,0.,photo,16), mask, road.x - 12.8, road.y);
     }
     vec2 mt = mercatorOffset(angle);
     uint slot = frame.site.w == 4. ? vectorPage(mt * 2.) : missingPage;
@@ -65,6 +65,7 @@ Habitat habitat(vec2 angle, float dist) {
             }
         }
     }
+    photo = regionalPhoto(angle,dist,0.,photo,14);
     Habitat site = worldGrass(mt, land, coverage, photo, photo.g > 0.);
     site.cover *= opacity;
     return site;

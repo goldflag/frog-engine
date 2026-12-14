@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FrogEngine VERSION 0.5 LANGUAGES CXX)
+project(FrogEngine VERSION 0.5 LANGUAGES C CXX)
 include(CTest)
 if(APPLE AND EXISTS "${CMAKE_SOURCE_DIR}/.build/sdk/macOS/bin/glslc" AND NOT DEFINED ENV{VULKAN_SDK})
   set(ENV{VULKAN_SDK} "${CMAKE_SOURCE_DIR}/.build/sdk/macOS")
@@ -14,10 +14,26 @@ add_library(world STATIC src/world.cpp src/ephemeris.cpp src/moon.cpp src/airfie
 target_compile_features(world PUBLIC cxx_std_20)
 target_include_directories(world PUBLIC src)
 find_package(Threads REQUIRED)
-add_library(streaming STATIC src/tile_io.cpp src/observations.cpp src/weather_feed.cpp src/tiles.cpp src/city_stream.cpp src/inland_water.cpp src/park_survey.cpp src/lake_banks.cpp src/quays.cpp src/pedestrians.cpp src/shibuya.cpp src/bay_mobility.cpp src/street_life.cpp src/street_furniture.cpp src/street_lights.cpp src/facade_details.cpp
+# Mapterhorn publishes lossless WebP. Only link the bounded decoder, also
+# in the cross builds where we want no additional shared libraries.
+include(FetchContent)
+FetchContent_Declare(libwebp
+  URL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
+  URL_HASH SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+function(frog_webp)
+  set(BUILD_SHARED_LIBS OFF)
+  foreach(tool ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO LIBWEBPMUX WEBPMUX EXTRAS)
+    set(WEBP_BUILD_${tool} OFF)
+  endforeach()
+  FetchContent_MakeAvailable(libwebp)
+  set_property(DIRECTORY "${libwebp_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+endfunction()
+frog_webp()
+add_library(streaming STATIC src/tile_io.cpp src/observations.cpp src/weather_feed.cpp src/tiles.cpp src/regional_tiles.cpp src/city_stream.cpp src/inland_water.cpp src/park_survey.cpp src/lake_banks.cpp src/quays.cpp src/pedestrians.cpp src/shibuya.cpp src/bay_mobility.cpp src/street_life.cpp src/street_furniture.cpp src/street_lights.cpp src/facade_details.cpp
   src/vector_tile.cpp src/manhattan_survey.cpp src/vector_buildings.cpp src/vector_ground.cpp src/street_paint.cpp src/vector_bridges.cpp src/distant.cpp
   src/night_map.cpp src/night_raster.cpp)
-target_link_libraries(streaming PUBLIC world PRIVATE Threads::Threads)
+target_link_libraries(streaming PUBLIC world PRIVATE Threads::Threads webpdecoder)
 if(WIN32)
   target_link_libraries(streaming PRIVATE winhttp)
 elseif(APPLE)
@@ -205,6 +221,9 @@ if(BUILD_TESTING)
   target_link_libraries(tile_io_tests PRIVATE streaming)
   add_test(NAME tile_io COMMAND tile_io_tests)
   set_tests_properties(tile_io PROPERTIES TIMEOUT 30)
+  add_executable(regional_tiles_tests tests/regional_tiles_tests.cpp)
+  target_link_libraries(regional_tiles_tests PRIVATE streaming)
+  add_test(NAME regional_tiles COMMAND regional_tiles_tests)
   add_executable(tiles_tests tests/tiles_tests.cpp)
   target_link_libraries(tiles_tests PRIVATE streaming)
   add_test(NAME tiles COMMAND tiles_tests)

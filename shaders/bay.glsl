@@ -1,6 +1,7 @@
 #ifndef FROG_BAY
 #define FROG_BAY
 #include "light.glsl"
+#include "regional.glsl"
 #include "materials.glsl"
 #include "grass.glsl"
 #include "strand.glsl"
@@ -21,7 +22,8 @@ layout(set = 0, binding = 29) uniform texture2D waterMirror;
 
 // The native 60 cm survey covers far more water than land. Each resident
 // patch spans 864 m, with 32 extra texels for filtering on each side.
-vec3 localImage(vec3 base, vec2 p, vec2 dx, vec2 dy, float pixels) {
+vec3 localImage(vec3 base, vec2 p, vec2 dx, vec2 dy, float pixels, out bool detailed) {
+    detailed = false;
     vec2 address = p / 864. + 8.;
     if (pixels > 10. || min(address.x, address.y) < 0. || max(address.x, address.y) >= 16.)
         return base;
@@ -38,6 +40,7 @@ vec3 localImage(vec3 base, vec2 p, vec2 dx, vec2 dy, float pixels) {
     vec2 page = vec2((tile - 1u) % 8u, (tile - 1u) / 8u);
     vec2 st = (page * 1024. + 32. + uv * 960.) / 8192.;
     vec3 sharp = textureGrad(sampler2D(nearPhoto, bayAniso), st, dx / (.9 * 8192.), dy / (.9 * 8192.)).rgb;
+    detailed = weight > .5;
     return mix(base, sharp, weight);
 }
 
@@ -143,12 +146,20 @@ vec3 bayRadiance(vec2 p, float h, vec3 ray, float dist, float footprint, vec2 dx
     vec2 slope = vec2(bayHeight(p + stepX, lod) - bayHeight(p - stepX, lod),
                       bayHeight(p + stepX.yx, lod) - bayHeight(p - stepX.yx, lod)) /
                  (spacing * 2.);
+    vec2 angle = (p-frame.bay.xy) / vec2(frame.bay.z,6371000.);
+    if (h>.5)
+        slope = mix(slope,regionalRelief(angle,dist,footprint*.67,vec4(h,slope,0.),true).yz,
+                    smoothstep(.5,3.,h));
     vec3 n = normalize(vec3(-slope.x, 1., -slope.y));
     vec3 photo = textureGrad(sampler2D(bayPhoto, bayAniso), uv, dx / baySpan, dy / baySpan).rgb;
+    // The downtown mosaic is already at native NAIP resolution.
     vec2 core = p - vec2(3000., 300.);
     float urban = 1. - smoothstep(1650., 2035., max(abs(core.x), abs(core.y)));
-    if (urban < 1.)
-        photo = localImage(photo, p, dx, dy, footprint);
+    if (urban < 1.) {
+        bool detailed;
+        photo = localImage(photo,p,dx,dy,footprint,detailed);
+        photo = regionalPhoto(angle,dist,footprint,photo,detailed ? 18 : 16);
+    }
     if (urban > 0.) {
         vec3 detail =
             textureGrad(sampler2D(downTown, bayAniso), core / 4096. + .5, dx / 4096., dy / 4096.).rgb;

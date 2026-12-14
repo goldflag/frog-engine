@@ -210,10 +210,16 @@ vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float dista
             zoom += parent * alpha * float(z);
             parent *= 1. - alpha;
         }
+        // An aerial tile may arrive before either global layer.
+        vec4 overlay = regionalImage(angle,distanceM,footprint,14);
+        photo = overlay.rgb + (1.-overlay.a)*photo;
+        relief = parent < .9999 ? relief / (1.-parent) : vec4(worldPosition.y,0.,0.,0.);
+        parent *= 1.-overlay.a;
         float weight = 1. - parent;
         if (weight > .0001) {
             float water;
-            result = weight * shadePages(photo / weight, relief / weight, normal, footprint, beam, skylightWeight, water, pack);
+            vec4 ground = regionalRelief(angle,distanceM,footprint*.67,relief,true);
+            result = weight * shadePages(photo / weight, ground, normal, footprint, beam, skylightWeight, water, pack);
             pack *= weight;
             source = vec4(photo, weight * water);
         }
@@ -277,6 +283,12 @@ void main() {
         }
         if (local > 0.) {
             Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
+            data.photo = regionalPhoto(angle,rangeM,footprint,data.photo,fine>.5 ? 15 : 14);
+            vec4 ground = regionalRelief(angle,rangeM,footprint*.67,
+                                         vec4(data.height,data.gradient,data.convexity),true);
+            data.height = ground.x;
+            data.gradient = ground.yz;
+            data.convexity = ground.w;
             float lake;
             float span = max(length(vec3(dx, dhx)), length(vec3(dy, dhy)));
             float pixel = 2. * frame.upTan.w * rangeM / frame.viewport.y;

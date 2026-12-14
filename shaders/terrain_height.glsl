@@ -1,7 +1,7 @@
 #ifndef FROG_TERRAIN_HEIGHT
 #define FROG_TERRAIN_HEIGHT
 #include "pages.glsl"
-#include "district.glsl"
+#include "regional.glsl"
 #include "survey.glsl"
 #include "airfields.glsl"
 layout(set = 0, binding = 1) uniform sampler2D heights;
@@ -62,6 +62,8 @@ float terrainHeight(vec2 offset, vec2 angle, vec2 p) {
     float city = bayWeight(bay);
     if (weight < 1. && city < 1.)
         h = mix(streamedHeight(angle, dist), h, weight);
+    if (city < 1.)
+        h = regionalHeight(angle,dist,h);
     if (city > 0.) {
         float local = bayHeight(bay, max(0., log2(max(1., d) / 2350.)));
         float rangeM = max(d, abs(local - frame.eye.y));
@@ -78,6 +80,8 @@ float terrainHeight(vec2 offset, vec2 angle, vec2 p) {
             float preciseHeight = mix(row.x, row.y, f.x) * 6553.5;
             local = mix(preciseHeight, local, smoothstep(180., 380., rangeM));
         }
+        if (local > .5)
+            local = mix(local,regionalHeight(angle,dist,local),smoothstep(.5,3.,local));
         h = mix(h, surveyHeight(bay,d,local), city);
     }
     h = riverbed(angle,d,h);

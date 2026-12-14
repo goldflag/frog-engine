@@ -9,9 +9,12 @@
 
 namespace frog {
 
-// Web Mercator XYZ tiles, north to south. Terrain levels 6–15, vectors at 10, 12, 13 and 14.
+// Web Mercator XYZ tiles, north to south. Base levels 6–15, regional surveys through 20, vectors at 10, 12,
+// 13 and 14.
+enum class TileLayer { Base, Aerial, Elevation };
 struct TileKey {
     int z, x, y;
+    TileLayer layer{TileLayer::Base};
     bool operator==(const TileKey&) const = default;
 };
 
@@ -20,13 +23,15 @@ struct TilePixels {
     static constexpr int seaLevel = 2048; // Bias on bathymetric pages. See shaders/pages.glsl.
     TileKey key;
     std::vector<uint8_t> rgba;     // sRGB imagery, alpha holds terrain confidence when masked
-    std::vector<uint16_t> heights; // sixths of a metre on land, biased on bathymetric pages. See pages.glsl for depth.
+    std::vector<uint16_t> heights; // Base land uses sixths of a metre, regional DEMs use eighths.
 
     bool masked{};
     bool coastalSurvey{}; // Includes pages whose alpha is still needed for confidence.
     bool opticalDepth{}; // Estimated from sand reflectance, not a sounding.
     bool bathymetry{}; // Mutually exclusive with masked. Alpha is survey coverage.
     double surfaceMetres(double sample) const {
+        if (key.layer == TileLayer::Elevation)
+            return sample / 8.;
         double height = sample - (bathymetry ? seaLevel : 0);
         return height > 0 ? height / unitsPerMetre : 0.;
     }

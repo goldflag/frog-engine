@@ -260,13 +260,14 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     }
     { // Array layers use tile-local UVs. Bilinear sampling is independent
         // of which worker finished first, even on an arbitrary cache hit.
-        auto atlas = [&](VkFormat format) {
-            const int side = streaming ? tileWidth : 1;
+        auto atlas = [&](VkFormat format, int width, int layers) {
+            const int side = streaming ? width : 1;
             return image(side, side, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
-                         streaming ? capacity : 2);
+                         streaming ? layers : 2);
         };
-        textures[8] = atlas(VK_FORMAT_R16_UNORM);
-        textures[9] = atlas(VK_FORMAT_R8G8B8A8_SRGB);
+        textures[8] = atlas(VK_FORMAT_R16_UNORM, tileWidth, capacity);
+        textures[9] = atlas(VK_FORMAT_R8G8B8A8_SRGB, tileWidth, reliefStart);
+        textures[57] = atlas(VK_FORMAT_R16_UNORM, reliefWidth, reliefSlots);
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         info.magFilter = info.minFilter = VK_FILTER_LINEAR;
         info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -324,7 +325,7 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
             b.pImmutableSamplers = &samplers[shadowBinding - 1];
         // Share the two city samplers. MoltenVK exposes sixteen fragment
         // samplers even though it supports many more sampled images.
-        if (i == 0 || i == 12 || i == 32 || i==34 || i==50)
+        if (i == 0 || i == 12 || i == 32 || i == 34 || i == 50 || i == 59)
             b.descriptorType = uboType;
         else if ((i >= objectsBinding && i <= indirectBinding) || i == 30 || i==35 || i==36 || i==39)
             b.descriptorType = storageType;
@@ -346,7 +347,7 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
         if(i==7 || i==11 || i==41 || i==42 || i==48 || i==52)b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
         if (i == 38 || i == 39 || i==43 || i==44 || i==46 || i==49)
             b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        if (i == 53)
+        if (i == 53 || i == 58 || i == 59)
             b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         if (i == 40 || i == 41 || i == 51 || i == 52 || i == 55)
             b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
@@ -362,10 +363,10 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     pi.pPushConstantRanges = &range;
     pi.pushConstantRangeCount = 1;
     VK_TRY(vkCreatePipelineLayout(device, &pi, nullptr, &pipelineLayout));
-    VkDescriptorPoolSize sizes[] = {{uboType, 6 * inFlight},
+    VkDescriptorPoolSize sizes[] = {{uboType, 7 * inFlight},
                                     {imageType, 22 * inFlight + 1},
                                     {storageType, 10 * inFlight},
-                                    {textureType, 23 * inFlight},
+                                    {textureType, 24 * inFlight},
                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * inFlight + 1},
                                     {samplerType, 3 * inFlight}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -432,8 +433,10 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
             s.vehicles = buffer(vehicleLimit * sizeof(Vehicle), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         s.pages = buffer(pageUniformBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         std::memset(s.pages.map, 0, pageUniformBytes);
+        s.surveys = buffer(sizeof(RegionalTable), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        std::memset(s.surveys.map, 0, sizeof(RegionalTable));
         if (streaming)
-            s.staging = buffer(uploadLimit * tileBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            s.staging = buffer(uploadLimit * uploadBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         s.patch = buffer(maxPatches * sizeof(Patch), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         s.overlay = buffer(hudCapacity * sizeof(HudVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -523,7 +526,7 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
         signWrite.descriptorCount = 1;
         signWrite.descriptorType = uboType;
         signWrite.pBufferInfo = &signs;
-        for (unsigned i = 51; i < descriptorCount; ++i) {
+        for (unsigned i = 51; i < 59; ++i) {
             auto& image = images[i - 1];
             image = {VK_NULL_HANDLE, textures[i - 1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             auto& entry = write[fixedBindings + 1 + (i - 51)];
@@ -534,6 +537,14 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
             entry.descriptorType = textureType;
             entry.pImageInfo = &image;
         }
+        VkDescriptorBufferInfo surveys{s.surveys.buffer, 0, sizeof(RegionalTable)};
+        auto& surveyWrite = write[fixedBindings + 1 + (59 - 51)];
+        surveyWrite = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        surveyWrite.dstSet = s.bindings;
+        surveyWrite.dstBinding = 59;
+        surveyWrite.descriptorCount = 1;
+        surveyWrite.descriptorType = uboType;
+        surveyWrite.pBufferInfo = &surveys;
         vkUpdateDescriptorSets(device, fixedBindings + 1 + (descriptorCount - 51), write, 0, nullptr);
     }
     makeAtmosphereTables();
@@ -546,38 +557,47 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
 void Gpu::Impl::stream(Slot& s, const TileSet* tiles) {
     ensure(streaming == (tiles != nullptr), "Incorrect streaming state");
     const auto pending = tiles ? tiles->uploads() : std::span<const TileUpload>{};
-    if (tiles)
+    if (tiles) {
         std::memcpy(s.pages.map, tiles->pages().data(), sizeof(PageTable));
+        std::memcpy(s.surveys.map, &tiles->surveys(), sizeof(RegionalTable));
+    }
     if (atlasReady && pending.empty())
         return;
     constexpr auto shader = shaderStages;
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr auto read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    for (int k = 0; k < 2; ++k) {
-        auto& atlas = textures[8 + k];
-        const auto src = atlasReady ? read : VK_IMAGE_LAYOUT_UNDEFINED;
-        barrier(s.cmd, atlas, src, pending.empty() ? read : dst,
-                atlasReady ? shader : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pending.empty() ? shader : transfer,
-                atlasReady ? VK_ACCESS_SHADER_READ_BIT : 0,
-                pending.empty() ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT);
-        if (pending.empty())
-            continue;
+    for (int k : {8, 9, 57}) {
+        auto& atlas = textures[k];
         std::array<VkBufferImageCopy, uploadLimit> regions{};
+        uint32_t count = 0;
         for (size_t i = 0; i < pending.size(); ++i) {
             auto [index, p] = pending[i];
-            auto& copy = regions[i];
-            copy.bufferOffset = i * tileBytes + (k ? 2 * tilePixels : 0);
+            bool dem = p->key.layer == TileLayer::Elevation;
+            if ((k == 8 && p->key.layer != TileLayer::Base) || (k == 9 && dem) || (k == 57 && !dem))
+                continue;
+            auto& copy = regions[count++];
+            copy.bufferOffset = i * uploadBytes + (k == 9 ? 2 * tilePixels : 0);
             auto* mapped = static_cast<uint8_t*>(s.staging.map) + copy.bufferOffset;
-            if (k)
-                std::memcpy(mapped, p->rgba.data(), 4 * tilePixels);
+            if (k == 9)
+                std::memcpy(mapped, p->rgba.data(), p->rgba.size());
             else
-                std::memcpy(mapped, p->heights.data(), 2 * tilePixels);
-            copy.imageExtent = {tileWidth, tileWidth, 1};
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, uint32_t(index), 1};
+                std::memcpy(mapped, p->heights.data(), 2 * p->heights.size());
+            uint32_t side = dem ? reliefWidth : tileWidth;
+            copy.imageExtent = {side, side, 1};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                     uint32_t(dem ? index - reliefStart : index), 1};
         }
-        vkCmdCopyBufferToImage(s.cmd, s.staging.buffer, atlas.image, dst, uint32_t(pending.size()),
-                               regions.data());
+        if (atlasReady && !count)
+            continue;
+        const auto src = atlasReady ? read : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier(s.cmd, atlas, src, count ? dst : read,
+                atlasReady ? shader : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, count ? transfer : shader,
+                atlasReady ? VK_ACCESS_SHADER_READ_BIT : 0,
+                count ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT);
+        if (!count)
+            continue;
+        vkCmdCopyBufferToImage(s.cmd, s.staging.buffer, atlas.image, dst, count, regions.data());
         barrier(s.cmd, atlas, dst, read, transfer, shader, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT);
     }

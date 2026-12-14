@@ -396,6 +396,7 @@ Gpu::Impl::~Impl() {
             destroy(s.lightning);
             destroy(s.overlay);
             destroy(s.pages);
+            destroy(s.surveys);
             destroy(s.staging);
             destroy(s.deckInstances);
             destroy(s.quayInstances);
