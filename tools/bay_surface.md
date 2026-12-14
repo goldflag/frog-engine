@@ -18,6 +18,10 @@ All rasters are north-up and sampled at pixel centres. The chart origin is 37.79
 - Each completed download is cached in `.build/bay-surface/sources/`. A retry reuses finished files. The script requests a [public read token](https://planetarycomputer.microsoft.com/docs/concepts/sas/) for missing photographs. It reads the required overview levels from cloud-optimised TIFFs in ranges of up to 16 MiB, plus the native image for downtown. Many of the cached TIFFs contain only their header and overview data.
 - A SHA-256 digest pins the filenames and bytes of all 55 cached inputs. A mismatch can indicate a damaged cache or a republished survey. Keep the old cache separate when checking against a fresh download.
 
+## Coastal detail
+
+The optional [coast and lidar packs](bay_coast.md) add effective depths, wave exposure, a graded beach and the individual Seal Rocks. The outcrops use above-water returns that a water-class filter would discard. The engine keeps the original height file intact.
+
 ## Runtime textures
 
 After preparing the [building volumes](city_buildings.md) and [roads and canopy](landcover.md), run `uv run tools/bay_pack.py`. The renderer reads BC7 mip chains for the two aerial layers and the four independent channels of the ground mask. Streets use BC5. A 4,096 × 4,096 R16 skyline surface stores roof elevations and facade signatures for reflections in nearby glazing. Run `uv run tools/bay_pack.py --verify` to check lengths, mip offsets and skyline coverage. The JPEG files, water mask and working PNGs stay out of the desktop packages.

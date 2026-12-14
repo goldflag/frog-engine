@@ -1,4 +1,5 @@
 #include "tiles.hpp"
+#include <algorithm>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -38,8 +39,31 @@ void checkCoverage() {
     auto east = mercator({0., 180., 0.}, 13), west = mercator({0., -180., 0.}, 13);
     require(east.x == west.x && east.y == 4096, "wrap and equator");
 }
+void checkDetail() {
+    static_assert(tableSize * sizeof(Page) <= 16384, "portable uniform buffer size");
+    static_assert(capacity < 256, "page layer byte");
+    for (auto g : {Geo{40.712, -74.01, 400.}, Geo{-37., 179.999, 600.}, Geo{82., -179.999, 180.}}) {
+        // At grazing angles the centre of the image is well beyond the nearest tiles.
+        Camera cam{position(g.lat, g.lon, g.alt), 85 * rad, -1 * rad};
+        auto keys = selectTiles(cam, 2560, 1440, false);
+        for (int z = minZoom; z <= maxZoom; ++z) {
+            auto p = mercator(g, z);
+            require(keys.at(z - minZoom) == TileKey{z, int(p.x), int(p.y)}, "coarse-to-fine eye column");
+        }
+    }
+    Camera bay{position(bayLat, bayLon, 370.), 0., -60 * rad};
+    auto without = selectTiles(bay, 1920, 1080, false);
+    auto with = selectTiles(bay, 1920, 1080, false, true);
+    auto high = [](TileKey key) { return key.z >= 14; };
+    require(std::any_of(without.begin(), without.end(), high), "high zoom available without the chart");
+    require(std::none_of(with.begin(), with.end(), high), "no hidden high zoom downloads over the Bay");
+    bay.eye = position(bayLat, bayLon, 44000.);
+    auto far = selectTiles(bay, 1920, 1080, false);
+    require(std::none_of(far.begin(), far.end(), high), "no high zoom downloads in the stratosphere");
+}
 } // namespace
 int main() {
     checkCoverage();
+    checkDetail();
     std::cout << "Tile selection passed\n";
 }

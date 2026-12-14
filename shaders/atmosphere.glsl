@@ -1,6 +1,7 @@
 #ifndef FROG_ATMOSPHERE_GLSL
 #define FROG_ATMOSPHERE_GLSL
 #include "pages.glsl"
+#include "optics.glsl"
 
 // Smooth lattice noise and analytic derivatives. The sky uses only the value.
 float hash12(vec2 p) {
@@ -27,98 +28,28 @@ vec3 viewRay() {
                      p.y * frame.upTan.w * frame.upTan.xyz);
 }
 
-// Optical distances are in km. The two density columns represent molecular air
-// and the thinner aerosol layer in the valleys. RGB holds linear radiance.
-const vec2 invScale = vec2(1.0 / 8.0, 1.0 / 1.45);
-const vec3 rayleigh = vec3(0.0058, 0.0135, 0.0331);
-const float aerosol = 0.018;
-
-vec3 extinction(vec2 column) {
-    return column.x * rayleigh + column.y * aerosol;
-}
-
-vec3 sunlightAt(float h, float mu) {
-    vec2 density = exp(-max(h, 0.) * invScale);
-    vec2 mass = density / (invScale * sqrt(vec2(max(mu, 0.) * max(mu, 0.)) + vec2(.0015, .00035)));
-    vec3 tint = mix(vec3(1.17, .86, .80), vec3(1., .99, 1.04), smoothstep(.04, .46, mu));
-    return exp(-extinction(mass)) * tint * smoothstep(-.055, .015, mu);
-}
-vec3 sunlight(float h) {
-    return sunlightAt(h, frame.sun.y);
-}
-vec3 skyAt(float mu) {
-    return mix(vec3(.0018, .0035, .008),
-               mix(vec3(.025, .04, .085), vec3(.115, .182, .286), smoothstep(-.06, .38, mu)),
-               smoothstep(-.19, -.025, mu));
-}
-vec3 skylight() {
-    return skyAt(frame.sun.y);
-}
-vec3 airAt(vec3 surface, vec3 ray, vec2 column, float scatterHeight, float sunAngle) {
-    vec3 optical = extinction(column);
-    vec3 trans = exp(-optical);
-    float mu = clamp(dot(ray, frame.sun.xyz), -1.0, 1.0);
-    float molecularPhase = 0.1875 * (1.0 + mu * mu);
-    const float g = 0.78;
-    float aerosolPhase = 0.25 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
-    vec3 molecular = rayleigh * column.x / max(optical, vec3(1e-6));
-    vec3 phase = mix(vec3(aerosolPhase), vec3(molecularPhase), molecular);
-    vec3 radiance = 1.47 * phase * sunlightAt(scatterHeight, sunAngle) + 0.61 * skyAt(sunAngle);
-    // Light scattered back into the low air above the city. Use the
-    // same optical column on geometry and sky rays to keep the horizon continuous.
-    if (frame.bay.w > 0. && sunAngle < .01 && frame.eye.y < 9600.) {
-        vec2 center = vec2(2600., 800.) - frame.bay.xy;
-        float along = clamp(dot(center, ray.xz), 0., 14500.);
-        float glow = 1. - smoothstep(3500., 18000., length(center - along * ray.xz));
-        glow *= exp(-max(.0, ray.y) * 4. - frame.eye.y * .00047);
-        glow *= 1. - smoothstep(-.19, .01, sunAngle);
-        radiance += glow * vec3(.040, .024, .024);
-    }
-    return surface * trans + radiance * (1.0 - trans) * (0.78 + 0.22 * trans.g);
-}
+#include "color.glsl"
+#include "weather.glsl"
+#include "sky_radiance.glsl"
+#include "night_sky.glsl"
 
 // Average density along a finite ray over terrain. The two-point Gauss rule
 // includes the dip below the tangent over long distances. Both endpoints are
 // measured above their local ground datum.
-vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm) {
+vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm, float reflectedSky) {
     float dip = distanceKm * distanceKm * (1000.0 * frame.world.y / 12.0);
     float a = max(mix(frame.eye.y * 0.001, groundKm, 0.211325) - dip, 0.0);
     float b = max(mix(frame.eye.y * 0.001, groundKm, 0.788675) - dip, 0.0);
     vec2 column = 0.5 * distanceKm * (exp(-a * invScale) + exp(-b * invScale));
-    return airAt(surface, ray, column * .85, .5 * (a + b), frame.sun.y);
+    // Reflected cloud radiance already accounts for cloud transmission.
+    // Do not darken it again with the ground's direct-light shadow.
+    vec3 ground = surface * mix(weatherShadow(ray * (distanceKm * 1000.)), 1., reflectedSky);
+    vec3 air = airAt(ground, ray, column * .85, .5 * (a + b), frame.sun.y);
+    return weatherVolume(air, ray, distanceKm * 1000.);
 }
 
-// An optically thin, wind-stretched ice layer at 10.5 km. Fade the long,
-// grazing paths into the horizon and the layer itself as the eye approaches.
-vec3 cirrus(vec3 ray, vec3 sky) {
-    const float height = 10500.0;
-    float above = height - frame.eye.y;
-    if (frame.stream.w <= 0. || above <= 0.0 || ray.y <= 0.0)
-        return sky;
-    float radius = 1.0 / frame.world.y;
-    float b = ray.y * (radius + frame.eye.y);
-    float c = above * (2.0 * radius + height + frame.eye.y);
-    float distanceM = c / (b + sqrt(b * b + c));
-    if (distanceM >= 98000.0)
-        return sky;
-    vec2 p = (frame.eye.xz + ray.xz * distanceM) * 0.001;
-    p -= vec2(0.019, 0.007) * frame.forwardTime.w;
-    p = mat2(0.94, -0.342, 0.342, 0.94) * p;
-
-    float spread = lattice(p / 22.0).x;
-    float curl = lattice(p / 6.7).x;
-    float billow = lattice(p / 1.93).x;
-    p += vec2(2.0 * curl, 5.2 * spread + 2.45 * curl + 0.61 * billow);
-    float body = lattice(p / vec2(9.5, 4.3)).x;
-    float streaks = lattice(p / vec2(3.8, 1.14)).x;
-    float wisps = lattice(p / vec2(1.48, 0.37)).x;
-    float ice =
-        smoothstep(-0.07, 0.64,
-                   0.68 * spread + 0.31 * curl + 0.68 * body + 0.36 * streaks + 0.18 * wisps + 0.15 * billow);
-    float fade = smoothstep(0.0, 2500.0, above) * (1.0 - smoothstep(39000.0, 98000.0, distanceM));
-    float toward = max(dot(ray, frame.sun.xyz), 0.0);
-    vec3 light = skylight() + sunlight(10.5) * (0.59 + 0.47 * toward * toward);
-    return mix(sky, max(light, sky), 0.15 * ice * fade);
+vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm) {
+    return aerialPerspective(surface, ray, distanceKm, groundKm, 0.);
 }
 
 // Surface radiance from the global basemap. Alpha contains emission, independent
@@ -130,22 +61,8 @@ float ocean(vec3 rgb, float h) {
 vec3 blueWater(vec3 rgb) {
     return vec3(.002, .016, .058) + min(rgb * vec3(.4, .68, .82), vec3(.025, .18, .26));
 }
-vec3 nightGlow(float value, float sun, vec2 uv, float distanceM) {
-    float energy = value * value * (.22 + .78 * value);
-    if (sun < .04 && frame.eye.y < 56000. && value > .005) {
-        // Orbital radiance covers kilometres per texel. At flight height
-        // resolve the field into scattered lights instead of lighting every
-        // hillside continuously. Blend to its mean below pixel resolution.
-        vec2 grid = uv * vec2(524288., 262144.);
-        vec2 d = fract(grid) - .5;
-        float subpixel = smoothstep(14., 84., distanceM * 2. * frame.upTan.w / frame.viewport.y);
-        float level = hash12(floor(grid));
-        float lamp = smoothstep(.58, .95, level) * exp(-dot(d, d) * 26.);
-        float local = .009 + mix(lamp, .028, subpixel);
-        energy *= mix(local, 1., smoothstep(3500., 56000., frame.eye.y));
-    }
-    return vec3(1., .54, .18) * energy * (1. - smoothstep(-.20, .04, sun)) * .78;
-}
+#include "night_ground.glsl"
+#include "ocean_colour.glsl"
 // The same tile pyramid spans both paths. At continental scales the planet
 // is analytical, so sample colour from pages before the local mesh appears.
 vec3 orbitalPhoto(vec3 normal, vec3 base, float footprint) {
@@ -179,6 +96,10 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
         photo.rgb = orbitalPhoto(normal, photo.rgb, stepM * .74 / sqrt(facing));
     float h = textureLod(earthDEM, uv, max(0., mip - 1.)).r * 65535.;
     float water = ocean(photo.rgb, h);
+    // A bright turquoise bank at zero elevation is water, even when
+    // brighter than the dark-water classifier's entire range.
+    float shelf = max(shallowSignal(photo.rgb),marineSignal(photo.rgb))*(1.-smoothstep(1.,28.,h));
+    water = max(water,shelf);
     float noon = dot(normal, frame.sun.xyz);
     float direct = noon;
     if (water < 1. && mip < 3.) {
@@ -197,7 +118,10 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
         direct = mix(dot(slope, frame.sun.xyz), noon, smoothstep(1.2, 3., mip));
     }
     vec3 land = photo.rgb * .76 + .21 * sqrt(photo.rgb);
-    vec3 base = mix(land, blueWater(photo.rgb), water);
+    vec3 sea = blueWater(photo.rgb);
+    if (water > .0 && measuredOcean())
+        sea = marineAlbedo(waterColumn(uv,max(0.,mip-1.)),photo.rgb,1.,0.);
+    vec3 base = mix(land, sea, water);
     if (frame.world.w == 2.)
         base = mix(mix(vec3(.14, .17, .092), vec3(.72), smoothstep(900., 4100., h)), vec3(.009, .045, .092),
                    water);
@@ -210,54 +134,80 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
         ground += water * (daylight * ripple * (.26 + .74 * pow(1. - facing, 2.)) +
                            ambient * .17 * pow(1. - facing, 3.));
     }
-    return ground + nightGlow(photo.a, noon, uv, distanceM);
+    return ground + nightGlow(photo.a, noon, angularDelta(normal), distanceM, photo.rgb);
 }
 
+// Ground and orbital rays meet the same spherical ice shell. Resolve the
+// global cloud map's coarse edges into finer fields in Earth-fixed space.
 vec3 cloudDeck(vec3 surface, vec3 ray, vec3 normal, float distanceM) {
-    float enabled = frame.stream.w * smoothstep(10500., 44000., frame.eye.y);
+    float enabled = cloudAmount() * smoothstep(10500., 44000., frame.eye.y);
     if (enabled <= 0.)
         return surface;
-    float facing = max(.08, -dot(ray, normal));
-    vec3 at = normalize(normal - ray * (8800. * frame.world.y / facing));
+    const float shell = 8800.;
+    float r = 1. / frame.world.y;
+    float b = -(r + frame.eye.y) * ray.y;
+    float c = (frame.eye.y - shell) * (2. * r + frame.eye.y + shell);
+    float cloudDistanceM = c / max(.001, b + sqrt(max(0., b * b - c)));
+    vec3 at = normalize(vec3(0., r + frame.eye.y, 0.) + ray * cloudDistanceM);
+    float facing = max(.08, -dot(ray, at));
     float solar = dot(frame.sun.xyz, at);
-    vec2 uv = globalUV(at);
-    float mip = max(0., log2(max(.01, distanceM * 2. * frame.upTan.w / (frame.viewport.y * 9772. * facing))));
-    float raw = textureLod(earthClouds, uv, mip).r;
-    float cover = smoothstep(.065, .93, raw);
+    float footprint = cloudDistanceM * 2. * frame.upTan.w / (frame.viewport.y * facing);
+    float mip = max(0., log2(max(.01, footprint / 9772.)));
+    float raw = textureLod(earthClouds, globalUV(at), mip).r;
     float shadow =
         textureLod(earthClouds, globalUV(normal + frame.sun.xyz * .002 / max(.24, solar)), mip + .1).r;
+    // Match the viewer's explicit cover adjustment on the orbital shell
+    // and its shadow. Regional weather by itself preserves the global map.
+    float bias = frame.metering.w;
+    // Fill the gaps while preserving density variation in the original
+    // cloud bands, even at full coverage.
+    vec2 mask = max(vec2(raw, shadow) + min(0., bias), 0.);
+    mask = mix(mask, vec2(1.), .60 * max(0., bias));
+    raw = mask.x;
+    shadow = mask.y;
     vec3 source = surface * (1. - .45 * enabled * smoothstep(.16, .85, shadow));
-    vec3 white = vec3(.84, .89, .96);
-    vec3 clouds = white * (skyAt(solar) + sunlightAt(8.8, solar) * max(0., solar) * (.87 + raw * .27));
+    if (raw < .025 || cloudDistanceM >= distanceM)
+        return source;
+    float relief = 0.;
+    if (footprint < 4200.) {
+        vec3 position = cloudField().eastUpSouth * at * (r + shell);
+        float billow = cellular(position / 49152.) - .525;
+        float puff = cellular(position.zxy / 12288.) - .525;
+        float wisp = cellular(position.yzx / 3072.) - .525;
+        relief = .71 * billow * (1. - smoothstep(900., 4200., footprint)) +
+                 .46 * puff * (1. - smoothstep(240., 1300., footprint)) +
+                 .30 * wisp * (1. - smoothstep(60., 420., footprint));
+    }
+    float cloud = raw + relief * smoothstep(.025, .39, raw);
+    float cover = smoothstep(.06, .83, cloud) * smoothstep(0., 240., distanceM - cloudDistanceM);
+    vec3 white = vec3(.94, .96, 1.);
+    vec3 direct = sunlightAt(8.8, solar) * max(0., solar) * (.84 + .32 * cloud + .23 * relief);
+    vec3 clouds = white * (skyAt(solar) + direct);
     return mix(source, clouds, enabled * cover);
 }
 
 vec3 space(vec3 ray) {
-    float angle = length(ray - frame.sun.xyz);
-    float pixel = min(.004, 1.5 * frame.upTan.w / frame.viewport.y);
-    float disk = 1. - smoothstep(.00465 - pixel, .00465 + pixel, angle);
-    float bloom = .52 * exp(-angle * 70.) + 3.8 * exp(-angle * 185.);
-    vec3 source = vec3(1., .91, .74) * (disk * 18. + bloom);
-    float dark = max(1. - smoothstep(-.18, .0, frame.sun.y), smoothstep(45e3, 125e3, frame.eye.y));
-    if (dark > 0.) {
-        // Sparse stars tied to the world direction. Bound apparent size against
-        // the output pixel angle and suppress them in daylight.
-        vec2 p = globalUV(ray) * vec2(5900., 2950.);
-        vec2 id = floor(p);
-        float seed = hash12(id);
-        vec2 center = .18 + .64 * vec2(hash12(id + 31.), hash12(id - 37.));
-        vec2 delta = fract(p) - center;
-        float st = exp(-dot(delta, delta) * 25.);
-        float energy = pow(seed, 320.) * st;
-        source += dark * (vec3(.00015, .00028, .00065) + energy * vec3(.38, .45, .56));
-    }
-    return source;
+    float radius = .004653 * frame.celestial.x;
+    float height = max(.0, frame.eye.y * .001);
+    float angle = length(ray - apparentSun(height));
+    float pixel = min(.004, 1.35 * frame.upTan.w / frame.viewport.y);
+    float disk = 1. - smoothstep(radius - pixel, radius + pixel, angle);
+    float radial = min(1., angle / radius);
+    float limb = .44 + .69 * sqrt(max(0.,1.-radial*radial));
+    // Normalisation is E_sun / pi. A uniform disk subtends pi*r^2.
+    // Apply extinction before the sensor saturates, so the setting sun
+    // survives a long slant path and the red limb lasts beyond the blue.
+    float aureole = .61 * exp(-angle * 37.) + 9. * exp(-angle * 144.) + 48. * exp(-angle * 310.);
+    vec3 source = solarSpectrum * frame.celestial.y * (disk * limb / (radius * radius) + aureole);
+    float projection = clamp(dot(ray,frame.forwardTime.xyz), .15, 1.);
+    float rayPixel = 2. * frame.upTan.w / frame.viewport.y * projection * sqrt(projection);
+    return celestialLight(ray,source,rayPixel);
 }
 
 // Integrate through the visible portion of the atmosphere. This works both
 // inside and outside the shell. No atmosphere is added to rays missing it.
 vec3 background(vec3 ray) {
-    const float top = 96.;
+    const float top = skyCeiling;
     float r = .001 / frame.world.y;
     float height = max(frame.eye.y * .001, .001);
     float b = (r + height) * ray.y;
@@ -269,21 +219,20 @@ vec3 background(vec3 ray) {
         return space(ray);
     float start = max(0., -b - sqrt(atmoDisc));
     float end = land ? c / (sqrt(max(earthDisc, 0.)) - b) : max(0., sqrt(atmoDisc) - b);
-    float closest = clamp(-b, start, end);
-    vec2 column = vec2(0.);
-    const int steps = 9;
-    float side = (start + end - 2. * closest) / max(end - start, .001);
-    for (int i = 0; i < steps; ++i) {
-        float u = (float(i) + .5) / float(steps);
-        float t = mix(start, end, u + side * (u * u - u));
-        float dt = (1. + side * (2. * u - 1.)) * (end - start) / float(steps);
-        float rr = c + t * (t + 2. * b);
-        float alt = rr / (r + sqrt(max(r * r + rr, 0.)));
-        column += dt * exp(-max(alt, 0.) * invScale);
+    vec3 normal, trans, scatter;
+    if (!land && frame.eye.y < 28000.) {
+        // Remap to place more samples along the rapidly varying limb.
+        // Keep the actual sun and star positions at full screen resolution.
+        float horizon = skyHorizon(height);
+        float angle = asin(clamp(ray.y,-1.,1.));
+        float v = sqrt(max(0.,(angle - horizon) / (.5 * PI - horizon)));
+        float edge = .5 / float(textureSize(sampler2DArray(weatherLight, repeatLinear),0).x);
+        vec2 uv = vec2(skyAzimuth(ray), clamp(.5 * v, edge, .5 - edge));
+        scatter = weatherLighting(vec3(uv,3.)).rgb;
+        trans = weatherLighting(vec3(uv+vec2(.0,.5),3.)).rgb;
+    } else {
+        scatter = skyRadiance(ray,r,height,start,end,trans,normal);
     }
-    vec3 origin = vec3(0., r + height, 0.);
-    vec3 normal = normalize(origin + ray * closest);
-    float sunAngle = dot(normal, frame.sun.xyz);
     vec3 source;
     if (land) {
         source = worldSurface(normal, ray, end * 1000., true);
@@ -291,17 +240,10 @@ vec3 background(vec3 ray) {
     } else {
         source = space(ray);
     }
-    float scatterHeight = mix(min(height, 4.) + 2., 1.45, smoothstep(.25, 1., 1. - ray.y));
-    vec3 integrated = airAt(source, ray, column, scatterHeight, sunAngle);
-    return cirrus(ray, integrated);
-}
-vec4 displayColor(vec3 linear) {
-    // Photograph-like shoulder, followed by sub-code-value dithering of the
-    // sky. The swapchain handles the linear-to-sRGB conversion.
-    vec3 x = max(linear, vec3(0.0)) * (1.68 * frame.sun.w);
-    vec3 mapped = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
-    float dither = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-    return vec4(clamp(mapped + (dither / 255.0) * (1.96 * sqrt(mapped) + 0.045), 0.0, 1.0), 1.0);
+    // Bound the direct beam after the spectral filter. Unresolved drops
+    // and clouds then see a finite sensor highlight, as does the HDR path.
+    vec3 integrated = min(source * trans, vec3(64.)) + scatter;
+    return weatherVolume(cirrus(ray, frame.eye.y, integrated), ray, end * 1000.);
 }
 
 #endif

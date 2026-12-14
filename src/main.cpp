@@ -1,4 +1,9 @@
 #include "input.hpp"
+#include "camera_list.hpp"
+#include "coast.hpp"
+#include "airfields.hpp"
+#include "observations.hpp"
+#include "city_stream.hpp"
 #include "bay_flight.hpp"
 #ifdef _WIN32
 #include <SDL3/SDL_main.h>
@@ -56,38 +61,57 @@ struct Options {
     fs::path loader = FROG_VULKAN_LOADER;
 #endif
     bool detail = true, cull = true, orbit = false;
-    fs::path cache = cachePath(), trace, poses;
+    fs::path cache = cachePath(), trace, poses, cameraList;
+    std::vector<CameraInput> cameras;
     enum class Source { Auto, Base, Offline, Live } source = Source::Auto;
     double hz = 30, wait = -1;
-    int diskMiB = 1024, msaa = 0;
+    int diskMiB = 1024, msaa = 0, samples = 0;
     bool alps = true, clouds = true, city = true, trees = true, shadows = true, traffic = true;
+    bool vectors = true, waves = true;
+    std::optional<Weather> weather;
+    std::optional<Wind> wind;
+    bool observations{}, liveNetwork{}, lightning=true;
+    fs::path weatherFile;
     int view = -1, frames = 0, bench = 0, debug = 0;
     double seconds = 0;
     std::optional<double> fov;
     std::optional<double> hour;
+    std::optional<SolarTrack> track;
+    bool utc{};
+    bool listChapters=false;
+    bool fixedExposure = false;
     float exposure = 1;
     bool showHud = true, help = false, vsync = true, validation = false, retina = false, paused = false;
     std::optional<Camera> camera;
+    std::optional<double> agl;
     std::optional<std::string> place;
     bool headless() const { return bench || !still.empty() || !sequence.empty() || !raw.empty(); }
 };
 void usage() {
     std::puts(
         "Frog Engine | Earth\n"
-        "  ./run.sh [--view 0..9] [--chapters] [--hour 0..24] [--size 1440x900] [--retina] [--no-vsync]\n"
-        "           [--time SECONDS] [--fov DEGREES] [--exposure SCALE] [--orbit] [--paused] [--clean] "
+        "  ./run.sh [--view 0..16] [--chapters] [--hour 0..24] [--size 1440x900] [--retina] [--no-vsync]\n"
+        "           [--date YYYY-MM-DD | --utc YYYY-MM-DDTHH:MM:SSZ]\n"
+        "           [--time SECONDS] [--fov DEGREES] [--exposure SCALE] [--fixed-exposure] [--orbit] [--paused] [--clean] "
         "[--help-panel]\n"
-        "           [--at LAT LON METRES HEADING PITCH | --place NAME] [--lod|--bare] [--validation]\n"
+        "           [--at LAT LON MSL HEADING PITCH | --ground LAT LON AGL HEADING PITCH | --place NAME]\n"
+        "           [--lod|--bare] [--validation]\n"
         "           [--still PATH.png] [--bench FRAMES [--trace FILE.csv]] [--frames N] [--data DIRECTORY] "
         "[--shaders DIRECTORY]\n"
         "           [--sequence DIR|--raw FILE.bgra  --frames N --hz 30] [--poses FILE.csv]\n"
-        "           [--no-detail] [--no-cull]\n"
+        "           [--sequence DIR --cameras FILE.csv] [--samples 1..128]\n"
+        "           [--no-detail] [--no-cull] [--no-vectors]\n"
+        "           [--weather clear|fair|broken|overcast|rain|storm|fog|snow|cumulus|front|showers|live | --weather-file CSV[.gz]] [--wind FROM_DEG MPS] [--no-lightning]\n"
         "           [--stream|--offline|--no-stream] [--cache DIR] [--disk-mib N] [--wait-tiles SEC]\n"
-        "           [--pages] [--no-alps] [--no-clouds] [--no-city] [--no-trees] [--no-shadows] "
+        "           [--pages] [--no-alps] [--no-clouds] [--no-waves] [--no-city] [--no-trees] [--no-shadows] "
         "[--no-traffic] [--msaa 1|2|4|8]\n"
         "Views 0 San Francisco, 5 globe, 6 descent, 7 Milan flight, 8 night lights, 9 Mount Fuji. Views 1-4 "
         "Swiss Alps.\n"
-        "F finds a place. H toggles controls. Use --still or --bench for an offscreen Vulkan run.");
+        "10 Manhattan, 11 London, 12 Paris, 13 Tokyo, 14 Alps to Milan, 15 world tour, 16 Na Pali Coast.\n"
+        "The window opens on Earth. Drag to move, scroll to zoom, Shift + drag to tilt. Right-click for a point.\n"
+        "F searches. J plays the world tour. H opens help. I shows performance. "
+        "Open Time & weather to adjust the sun, clouds, wind and sea.\n"
+        "Use --still or --bench for an offscreen Vulkan run.");
 }
 Options parse(int argc, char** argv) {
     Options opts;
@@ -145,9 +169,8 @@ Options parse(int argc, char** argv) {
             return n;
         };
         if (arg == "--chapters") {
-            for (const auto& chapter : bayChapters)
-                std::printf("%.0f\t%s\n", chapter.second, chapter.name);
-            std::exit(0);
+            opts.listChapters=true;
+            continue;
         }
         if (arg == "--help" || arg == "-h") {
             usage();
@@ -166,7 +189,11 @@ Options parse(int argc, char** argv) {
             opts.cache = utf8Path(value());
         else if (arg == "--place")
             opts.place = value();
-        else if (arg == "--msaa") {
+        else if (arg == "--samples") {
+            opts.samples = count();
+            if (opts.samples > 128)
+                throw std::runtime_error("Use --samples 1 through 128");
+        } else if (arg == "--msaa") {
             opts.msaa = count();
             if (opts.msaa != 1 && opts.msaa != 2 && opts.msaa != 4 && opts.msaa != 8)
                 throw std::runtime_error("MSAA must be 1, 2, 4 or 8");
@@ -176,7 +203,29 @@ Options parse(int argc, char** argv) {
             opts.wait = number();
             if (opts.wait < 0 || opts.wait > 600.)
                 throw std::runtime_error("Use --wait-tiles 0 through 600 seconds");
-        } else if (arg == "--no-clouds")
+        } else if (arg == "--wind") {
+            double bearing=number();
+            opts.wind=Wind::from(bearing,number());
+        } else if (arg == "--weather") {
+            auto requested = value();
+            if(!opts.weatherFile.empty())throw std::runtime_error("Choose weather by name or from a file");
+            opts.weather.reset();
+            opts.observations=requested=="live";
+            for (int i=0;i<int(Weather::Count);++i)
+                if(weatherName(Weather(i))==requested) opts.weather=Weather(i);
+            if(!opts.weather && !opts.observations) throw std::runtime_error("Use --weather clear, fair, broken, overcast, rain, storm, fog, snow, cumulus, front, showers or live");
+        } else if (arg=="--weather-file") {
+            if(opts.observations || opts.weather)throw std::runtime_error("Choose weather by name or from a file");
+            opts.weatherFile=utf8Path(value());
+            if(opts.weatherFile.empty())throw std::runtime_error("Expected a METAR CSV or CSV.gz file");
+            opts.observations=true;
+        } else if(arg=="--no-lightning")
+            opts.lightning=false;
+        else if (arg == "--no-vectors")
+            opts.vectors=false;
+        else if (arg == "--no-waves")
+            opts.waves = false;
+        else if (arg == "--no-clouds")
             opts.clouds = false;
         else if (arg == "--pages")
             opts.debug = 3;
@@ -186,6 +235,8 @@ Options parse(int argc, char** argv) {
             opts.trace = utf8Path(value());
         else if (arg == "--poses")
             opts.poses = utf8Path(value());
+        else if (arg == "--cameras")
+            opts.cameraList = utf8Path(value());
         else if (arg == "--still")
             opts.still = utf8Path(value());
         else if (arg == "--raw")
@@ -220,6 +271,13 @@ Options parse(int argc, char** argv) {
             opts.seconds = number();
         else if (arg == "--hour")
             opts.hour = number();
+        else if (arg == "--date" || arg == "--utc") {
+            if (opts.track)
+                throw std::runtime_error("Specify just one --date or --utc");
+            opts.utc = arg == "--utc";
+            opts.track = opts.utc ? utcInstant(value()) : calendarDate(value());
+        } else if (arg == "--fixed-exposure")
+            opts.fixedExposure=true;
         else if (arg == "--exposure")
             opts.exposure = float(number());
         else if (arg == "--clean")
@@ -238,12 +296,19 @@ Options parse(int argc, char** argv) {
             opts.debug = 1;
         else if (arg == "--bare")
             opts.debug = 2;
-        else if (arg == "--at") {
+        else if (arg == "--at" || arg == "--ground") {
+            if (opts.camera)
+                throw std::runtime_error("Specify a single camera");
             Camera custom;
             const double lat = number(), lon = number(), alt = number();
             if (std::abs(lat) > 90 || std::abs(lon) > 180 || alt > maxAltitude || alt < -1000.)
                 throw std::runtime_error(
                     "Expected latitude -90..90, longitude -180..180 and altitude -1000..44000000 m");
+            if (arg == "--ground") {
+                if (alt < .8 || alt > 1000.)
+                    throw std::runtime_error("Expected height above terrain from 0.8 to 1000 m");
+                opts.agl = alt;
+            }
             custom.eye = position(lat, lon, alt);
             custom.yaw = rad * number();
             custom.pitch = rad * number();
@@ -257,16 +322,44 @@ Options parse(int argc, char** argv) {
         } else
             throw std::runtime_error("Unknown option " + arg);
     }
-    if ((opts.fov && (*opts.fov < 20 || *opts.fov > 100)) || opts.view > lastView ||
+    if ((opts.fov && (*opts.fov < 6 || *opts.fov > 100)) || opts.view > lastView ||
         !std::isfinite(opts.exposure) || opts.exposure <= 0 ||
         (opts.hour && (*opts.hour < 0 || *opts.hour > 24)))
         throw std::runtime_error("Option out of range, see --help");
+    if (opts.utc && (opts.hour || !opts.cameraList.empty()))
+        throw std::runtime_error("--utc supplies the solar hour and cannot be combined with --hour or --cameras");
+    if(opts.listChapters) {
+        for (const auto& c:chapters(opts.view<0 ? 0:opts.view))
+            std::printf("%.0f\t%s\n",c.second,c.name);
+        std::exit(0);
+    }
+    if (!opts.cameraList.empty()) {
+        if (opts.sequence.empty() || opts.frames || opts.view>=0 || opts.camera || opts.place || opts.orbit ||
+            opts.fov || opts.hour || opts.weather || opts.observations || opts.seconds!=0.)
+            throw std::runtime_error("Use --cameras FILE.csv with --sequence DIR. Each row provides a camera, time and weather.");
+        std::ifstream input(opts.cameraList);
+        if (!input)
+            throw std::runtime_error("Cannot open camera list");
+        opts.cameras = readCameras(input);
+        if (opts.wind && opts.cameras.front().wind)
+            throw std::runtime_error("Choose --wind or wind columns in the camera list");
+        if (opts.track && opts.cameras.front().track)
+            throw std::runtime_error("Use either --date or the date column in the camera list");
+        opts.frames = int(opts.cameras.size());
+        opts.view=5;
+        if ((!opts.poses.empty() && fs::exists(opts.poses) && fs::equivalent(opts.poses,opts.cameraList)) ||
+            (fs::exists(opts.sequence) && fs::equivalent(opts.sequence,opts.cameraList.parent_path().empty() ? fs::path(".") : opts.cameraList.parent_path()) &&
+             opts.cameraList.filename().string().starts_with("frame-") && opts.cameraList.extension()==".png"))
+            throw std::runtime_error("Keep camera input and outputs separate");
+    }
     if (opts.hz < 1 || opts.hz > 240 || ((!opts.sequence.empty() || !opts.raw.empty()) && opts.frames <= 0))
         throw std::runtime_error("Use --sequence DIR --frames N and --hz 1..240");
     if (int(!opts.sequence.empty()) + int(!opts.still.empty()) + int(!opts.raw.empty()) +
             int(opts.bench != 0) >
         1)
         throw std::runtime_error("Pick one of --still, --bench, --raw or --sequence");
+    if (opts.samples && (opts.msaa || !opts.headless() || opts.bench))
+        throw std::runtime_error("Use --samples with --still, --raw or --sequence and omit --msaa");
     if (!opts.trace.empty() && !opts.bench)
         throw std::runtime_error("Use --trace FILE.csv with --bench N");
     if (!opts.poses.empty()) {
@@ -280,8 +373,13 @@ Options parse(int argc, char** argv) {
              pose.filename().u8string().starts_with(u8"frame-") && pose.extension() == ".png"))
             throw std::runtime_error("Use a separate file for camera poses");
     }
+    if (opts.agl && opts.orbit)
+        throw std::runtime_error("Use --ground for terrain following or --orbit for point tracking");
     if (opts.place && (opts.camera || opts.place->empty()))
         throw std::runtime_error("Supply a name for --place or coordinates for --at");
+    // An explicit live request may fetch station data for a capture.
+    // --offline and --no-stream always suppress network access.
+    opts.liveNetwork=opts.source==Options::Source::Auto || opts.source==Options::Source::Live;
     if (opts.source == Options::Source::Auto)
         opts.source = opts.headless() ? Options::Source::Offline : Options::Source::Live;
     if (opts.wait < 0)
@@ -293,15 +391,25 @@ Options parse(int argc, char** argv) {
 
 // Pixel coordinates are measured from the upper left edge. Export the nominal
 // pinhole camera, independent of the subpixel pattern used for antialiasing.
-void recordPose(std::ostream& csv, int frame, const Flight& flight, Geo geo, Size size, float exposure) {
+void recordPose(std::ostream& csv, int frame, const Flight& flight, Geo geo, Size size, float exposure, const Frame& f, const Observation* report, const SolarTrack* track) {
     const auto& cam = flight.cam;
+    Vec3 moon = tangent(geo).world({f.moon.x, f.moon.y, f.moon.z});
     const double focal = .5 * size.height / std::tan(.5 * cam.fov);
     csv << frame << ',' << flight.worldTime << ',' << geo.lat << ',' << geo.lon << ',' << geo.alt << ','
         << size.width << ',' << size.height << ',' << focal << ',' << focal << ',' << .5 * size.width << ','
         << .5 * size.height;
-    for (Vec3 axis : {cam.eye, cam.right(), cam.up() * -1., cam.forward(), sunlight(flight.hour)})
+    for (Vec3 axis : {cam.eye, cam.right(), cam.up() * -1., cam.forward(), track ? track->direction(flight.hour) : sunlight(flight.hour)})
         csv << ',' << axis.x << ',' << axis.y << ',' << axis.z;
-    csv << ',' << exposure << '\n';
+    csv << ',' << exposure << ',' << flight.clouds << ',' << f.weather.x << ',' << f.weather.y << ',' << f.weather.z << ',' << f.weather.w << ',' << f.wind.x << ',' << f.wind.y << ',' << f.wind.z << ',' << f.advection.x << ',' << f.advection.y
+        << ',' << f.advection.z << ',' << f.advection.w
+        << ',' << (report?report->time.time_since_epoch().count():0)
+        << ',' << (report?report->at.lat:0.) << ',' << (report?report->at.lon:0.)
+        << ',' << (report?report->temperature.value_or(-999.f):-999.f)
+        << ',' << (report?report->gust:0.f)
+        << ',' << f.lightning.x << ',' << f.lightning.y << ',' << f.lightning.z << ',' << f.lightning.w << ',' << f.metering.x
+        << ',' << f.scud.x << ',' << f.scud.y << ',' << f.scud.z << ',' << f.scud.w
+        << ',' << (track ? track->epoch+2451545. : 0.) << ',' << (track ? track->distance : 1.) << ',' << int(f.metering.z)
+        << ',' << moon.x << ',' << moon.y << ',' << moon.z << ',' << 2. * f.moon.w / rad << ',' << f.moonPrime.w << '\n';
 }
 struct Metrics {
     double fps{}, cpu{}, gpu{-1};
@@ -320,6 +428,11 @@ double percentile(std::vector<double> values, double quantile) {
 
 int run(const Options& o, SDL_Window* window) {
     const auto start = Clock::now();
+    std::unique_ptr<WeatherFeed> observations;
+    auto enableWeather=[&] {
+        if(!observations)observations=std::make_unique<WeatherFeed>(o.cache,o.weatherFile,o.liveNetwork);
+    };
+    if(o.observations)enableWeather();
     const auto planet = loadHeights(o.data, "planet");
     std::vector<uint16_t> heights, detail, bay;
     if (o.alps && fs::exists(o.data / "alps.h16.bin"))
@@ -330,34 +443,78 @@ int run(const Options& o, SDL_Window* window) {
         std::puts("Swiss inset: 6 m");
     }
     std::unique_ptr<TileSet> tiles;
+    std::unique_ptr<CityStream> cities;
+    const bool vectors = o.city && o.vectors && o.source!=Options::Source::Base;
+    const uint64_t budget = uint64_t(o.diskMiB) << 20;
+    const uint64_t vectorBudget = vectors ? budget/4 : 0;
     if (o.source != Options::Source::Base)
         tiles = std::make_unique<TileSet>(o.cache, o.source == Options::Source::Live, o.data / "starter",
-                                          uint64_t(o.diskMiB) << 20);
+                                          budget-vectorBudget);
     if (o.city && fs::exists(o.data / "bay.h16.bin"))
         bay = loadHeights(o.data, "bay");
+    auto coast = coastalMap(o.data, bay);
+    auto survey = bay.empty() ? std::vector<uint16_t>{} : coastalSurvey(o.data);
     Terrain terrain{heights, detail, planet, tiles.get(), bay};
+    terrain.coast = coast;
+    terrain.survey = survey;
+    Airfields airfields;
+    if(vectors && airfields.load(o.data / "runways.bin")) {
+        terrain.airfields=&airfields;
+        std::printf("Airfields: %zu paved runways\n",airfields.size());
+    }
+    if (vectors)
+        cities = std::make_unique<CityStream>(o.cache / "vectors-v1", o.source==Options::Source::Live,
+            o.data / "vectors", vectorBudget, terrain,
+            o.trees && (fs::exists(o.data / "foliage.bc7.bin") || fs::exists(o.data / "foliage.rgba.bin")));
+    if (window) {
+        SDL_SetWindowTitle(window, "Frog Engine  /  Preparing graphics...");
+        SDL_PumpEvents();
+    }
     Gpu gpu(window, window ? drawable(window) : o.size, terrain, o.data, o.shaders, o.vsync, o.validation,
-            o.msaa, o.traffic, o.trees, o.orbit);
+            o.msaa, o.traffic, o.trees, o.orbit, cities.get());
     terrain.objects = gpu.objectLayer();
-    int initial = o.view >= 0 ? o.view : (!bay.empty() && !o.camera && !o.place ? 0 : 5);
+    if (cities) {
+        cities->attach(terrain.objects);
+        terrain.objects = cities.get();
+    }
+    const bool oceanColour = fs::is_regular_file(o.data / "ocean.bc7.bin");
+    const bool hasWorld = cities && fs::exists(o.data / "vectors/14");
+    // Interactive sessions start on the map. Keep the existing default scene for
+    // unattended captures and benchmarks, including --time without --view.
+    const int captureView = hasWorld ? worldView : !bay.empty() ? 0 : 5;
+    const int initial = o.view >= 0 ? o.view : (window || o.camera || o.place) ? 5 : captureView;
     Flight flight(terrain, initial, o.seconds);
-    Finder finder{Places(o.data)};
+    Explorer ui(o.data);
+    Input controls(window, flight, ui);
+    ui.hint = window && o.view < 0 && !o.camera && !o.place;
+    ui.panel = o.help ? Panel::Help : Panel::None;
+    ui.env.waves = o.waves;
+    ui.env.lightning = o.lightning;
+    ui.env.changedTime = o.hour.has_value() || o.utc;
+    ui.env.date = o.track;
+    if (o.wind)
+        ui.env.setWind(*o.wind);
     flight.debug = o.debug;
     flight.showHud = o.showHud;
-    flight.help = o.help;
     flight.clouds = o.clouds;
+    flight.observations=o.observations;
+    if(o.weather)flight.setWeather(*o.weather);
     if (o.camera) {
         flight.cam = *o.camera;
-        flight.cam.constrain(terrain);
+        if (o.agl) {
+            flight.walk(*o.agl);
+            flight.cam.pitch = std::clamp(o.camera->pitch, -90. * rad, 90. * rad);
+        } else
+            flight.cam.constrain(terrain);
         flight.globe.reset();
         flight.autoplay = false;
     }
     if (o.place) {
-        finder.places.edit(*o.place);
-        const auto* match = finder.places.current();
-        if (!match || finder.places.text().find_first_not_of(' ') == std::string::npos)
+        ui.places.edit(*o.place);
+        const auto* match = ui.places.current();
+        if (!match || ui.places.text().find_first_not_of(' ') == std::string::npos)
             throw std::runtime_error("No place found. Try a city or latitude, longitude.");
-        finder.destination = *match;
+        ui.destination = *match;
         auto g = match->target;
         std::printf("Place: %s, %s\n", match->name.c_str(), match->region.c_str());
         flight.cam.eye = position(g.lat, g.lon, g.alt);
@@ -368,11 +525,15 @@ int run(const Options& o, SDL_Window* window) {
         flight.autoplay = false;
         flight.paused = true;
     }
-    if (o.hour || o.camera || o.place)
+    const SolarTrack* track = o.track ? &*o.track : nullptr;
+    if (o.utc) {
+        flight.scriptedClock = false;
+        flight.hour = track->referenceHour;
+    } else if (o.hour || o.camera || o.place)
         flight.setLocalTime(o.hour.value_or(14.5));
     if (o.fov)
         flight.zoom(*o.fov);
-    if (o.orbit)
+    auto beginOrbit = [&] {
         flight.toggleOrbit();
     if (flight.orbit && flight.orbit->object) {
         auto& hit = *flight.orbit->object;
@@ -383,20 +544,33 @@ int run(const Options& o, SDL_Window* window) {
             std::printf(" | feature %016llx", static_cast<unsigned long long>(hit.feature));
         std::puts("");
     }
-    auto where = geographic(flight.cam.eye);
-    std::printf("Ready in %.0f ms | view %d | lat %.6f lon %.6f | %.0f m MSL | %s\n",
-                ms(Clock::now() - start), flight.view, where.lat, where.lon, where.alt,
-                tiles ? (o.source == Options::Source::Live ? "streaming" : "offline cache") : "base maps");
-    std::fflush(stdout);
+    };
+    const bool deferOrbit = o.orbit && tiles && o.wait > 0.;
+    if (o.orbit && !deferOrbit)
+        beginOrbit();
+    auto logReady = [&] {
+        if (window) {
+            SDL_SetWindowTitle(window, "Frog Engine  /  Earth");
+            SDL_SetWindowProgressState(window, SDL_PROGRESS_STATE_NONE);
+        }
+        auto where = geographic(flight.cam.eye);
+        std::printf("Ready in %.0f ms | view %d | lat %.6f lon %.6f | %.0f m MSL | %s\n",
+                    ms(Clock::now() - start), flight.view, where.lat, where.lon, where.alt,
+                    tiles ? (o.source == Options::Source::Live ? "streaming" : "offline cache")
+                          : "base maps");
+        std::fflush(stdout);
+    };
+    if (!(tiles && o.wait > 0.))
+        logReady();
     Metrics metrics;
     std::vector<double> frameMs, cpuMs, gpuMs;
-    struct Observation {
+    struct TraceSample {
         double second;
         Geo eye;
         size_t patches;
         int uploads, resident;
     };
-    std::vector<Observation> trace;
+    std::vector<TraceSample> trace;
     if (!o.trace.empty()) {
         if (!o.trace.parent_path().empty())
             fs::create_directories(o.trace.parent_path());
@@ -417,7 +591,7 @@ int run(const Options& o, SDL_Window* window) {
             throw std::runtime_error("Cannot open camera pose output");
         poses << "frame,world_s,lat_deg,lon_deg,alt_m,width_px,height_px,fx_px,fy_px,cx_px,cy_px,"
                  "eye_x_m,eye_y_m,eye_z_m,right_x,right_y,right_z,down_x,down_y,down_z,"
-                 "forward_x,forward_y,forward_z,sun_x,sun_y,sun_z,exposure\n"
+                 "forward_x,forward_y,forward_z,sun_x,sun_y,sun_z,exposure,clouds,cloud_cover,cloud_base_m,cloud_depth_m,fog_per_km,wind_east_mps,wind_south_mps,rain,drift_east_m,drift_south_m,snow,thunder,observation_unix_s,station_lat_deg,station_lon_deg,temperature_c,wind_gust_mps,bolt_east_m,bolt_msl_m,bolt_south_m,bolt_power,fixed_exposure,low_cover,low_base_m,low_depth_m,low_extinction_scale,solar_jd,solar_au,frozen_samples,moon_x,moon_y,moon_z,moon_diameter_deg,moon_lit_fraction\n"
               << std::setprecision(17);
     }
     std::ofstream raw;
@@ -431,10 +605,26 @@ int run(const Options& o, SDL_Window* window) {
     int presented = 0;
     uint64_t triangles = 0;
     auto updateStart = last;
-    const auto preloadStart = Clock::now();
+    auto preloadStart = Clock::now();
     bool preload = tiles && o.wait > 0.;
     bool offlinePlace = o.place.has_value() && o.source != Options::Source::Live && !o.orbit;
+    int requested = -1;
     while (!end || frame < end) {
+        if (!o.cameras.empty() && requested != frame) {
+            const auto& input=o.cameras.at(frame);
+            flight.preset(5,input.seconds);
+            flight.globe.reset();
+            flight.cam=input.camera;
+            flight.groundHeight=input.groundHeight;
+            flight.followTerrain();
+            flight.setLocalTime(input.hour);
+            if (input.track)
+                track = &*input.track;
+            flight.setWeather(input.weather);
+            preloadStart=Clock::now();
+            preload=tiles && o.wait>0.;
+            requested=frame;
+        }
         if (!preload && frame == warmup) {
             gpu.idle();
             sampleStart = Clock::now();
@@ -443,34 +633,45 @@ int run(const Options& o, SDL_Window* window) {
         const auto begin = Clock::now();
         auto delta = ms(begin - last);
         last = begin;
-        Vec3 movement{};
-        bool boost = false;
         if (window) {
-            if (!poll(window, flight, gpu, shot, o.captures, finder))
+            if (!controls.poll(gpu, shot, o.captures))
                 break;
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
                 SDL_Delay(50);
                 continue;
             }
-            const bool* keys = SDL_GetKeyboardState(nullptr);
-            movement = {double(keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A]),
-                        double(keys[SDL_SCANCODE_E] - keys[SDL_SCANCODE_Q]),
-                        double(keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S])};
-            boost = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
         }
         double dt = window ? std::min(.05, delta * .001) : o.bench && frame >= warmup ? 1. / 60. : 0;
-        if (sequence && frame > 0)
+        if (sequence && frame > 0 && o.cameras.empty())
             dt = 1. / o.hz;
-        if (dt > 0 && !preload && !finder.open)
-            flight.tick(dt, movement, boost);
+        if (window)
+            track = ui.env.date ? &*ui.env.date : nullptr;
+        if (dt > 0 && !preload) {
+            if (window)
+                controls.advance(dt);
+            else
+                flight.tick(dt, {}, false);
+        }
         if (!window && !o.bench && dt == 0 && flight.autoplay)
             flight.speedReadout = length(tour(flight.view, flight.time + .001).eye - flight.cam.eye) * 1000;
         auto [w, h] = gpu.size();
+        auto requestCamera=flight.tileCamera();
+        if((flight.autoplay || flight.paused) && flight.view>=firstCityView && !flight.journey){
+            auto shot=worldFlight(flight.view,flight.time);
+            if(shot.prefetch) requestCamera=*shot.prefetch;
+        }
+        CityStatus city;
+        if(cities) {
+            auto sun = track ? track->direction(flight.hour) : sunlight(flight.hour);
+            bool night = dot(unit(requestCamera.eye), sun) < .075;
+            cities->tick(requestCamera,dt,preload || (!window && !o.bench && !sequence),night);
+            city=cities->stats();
+        }
         TileStatus stream;
         if (tiles) {
-            tiles->tick(flight.tileCamera(), w, h, !heights.empty(), dt, preload);
+            tiles->tick(requestCamera, w, h, !heights.empty(), dt, preload, !bay.empty());
             stream = tiles->stats();
-            flight.cam.constrain(terrain);
+            flight.followTerrain();
         }
         if (o.source != Options::Source::Live && !stream.io.queued && !stream.io.active && !stream.io.ready) {
             auto overview = [&](Vec3 eye) {
@@ -494,37 +695,73 @@ int run(const Options& o, SDL_Window* window) {
         }
         if (tiles) {
             if (preload) {
-                if ((stream.io.queued + stream.io.active + stream.io.ready == 0 && !stream.uploads) ||
+                auto idle = [](const TileIoStats& io){return !io.queued && !io.active && !io.ready;};
+                bool uploading = stream.uploads || city.uploads;
+                if ((idle(stream.io) && idle(city.io) && !uploading) ||
                     ms(Clock::now() - preloadStart) >= o.wait * 1000.) {
                     preload = false;
+                    // A coarse parent or the base globe can put the camera
+                    // dozens of metres above a low-lying waterfront. Restore
+                    // the requested fix once its local height data is in.
+                    if (!o.cameras.empty()) {
+                        flight.cam=o.cameras[frame].camera;
+                        flight.followTerrain();
+                    } else if(o.camera && !o.agl) {
+                        flight.cam.eye = o.camera->eye;
+                        flight.cam.constrain(terrain);
+                    }
+                    if(deferOrbit)beginOrbit();
+                    logReady();
                     gpu.restartHistory();
                     continue;
                 }
-                if (!stream.uploads) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    continue;
-                }
+                if (uploading) {
+                    gpu.preload(tiles.get());
+                    tiles->submitted();
+                    if(cities)cities->submitted();
+                } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
             }
         }
+        const Observation* station=nullptr;
+        if(flight.observations) {
+            enableWeather();
+            observations->track(flight,!window);
+            station=observations->current();
+        }
         const auto& cam = flight.cam;
-        auto uniforms = frameOf(cam, w, h, flight.worldTime, flight.hour, o.exposure, flight.debug);
+        auto uniforms = frameOf(cam, w, h, flight.worldTime, flight.hour, o.exposure, flight.debug, track);
+        uniforms.metering.x=o.fixedExposure ? 1.f : 0.f;
+        flight.sky.apply(uniforms,flight.worldTime);
+        if (window)
+            ui.env.apply(uniforms);
+        else if (o.wind)
+            o.wind->apply(uniforms);
+        else if (!o.cameras.empty() && o.cameras[frame].wind)
+            o.cameras[frame].wind->apply(uniforms);
+        if (!window && !o.lightning)
+            uniforms.advection.w = 0;
         if (!detail.empty())
             uniforms.eye.w = detailExtent;
         uniforms.grid.w = heights.empty() ? 0.f : 1.f;
         uniforms.bay.w = bay.empty() ? 0.f : 1.f;
+        if (!survey.empty())
+            uniforms.survey = {float(surveyX),float(surveyZ),float(1./surveySpan),float(surveyTop)};
         uniforms.shadow.w = o.shadows ? 1.f : 0.f;
         if (!o.trees)
             uniforms.surfaceOrigin.w = -1.f;
         uniforms.stream.y = float(stream.resident);
         uniforms.stream.w = flight.clouds ? 1.f : 0.f;
+        stormLight(uniforms,flight.worldTime);
+        surfaceResolution(uniforms, ui.env.waves, flight.worldTime);
         auto patches = visiblePatches(uniforms, o.cull);
         // The FPS indicator measures presentations only. Still captures have no display refresh.
         auto geo = geographic(cam.eye);
-        if (finder.destination && !flight.journey) {
-            auto at = finder.destination->target;
+        if (ui.destination && !flight.journey) {
+            auto at = ui.destination->target;
             if (!flight.globe || std::abs(geo.lat - at.lat) > .0001 || std::abs(geo.lon - at.lon) > .0001 ||
                 flight.globe->anchor)
-                finder.destination.reset();
+                ui.destination.reset();
         }
         HudStats stats{
             .width = w,
@@ -542,17 +779,17 @@ int run(const Options& o, SDL_Window* window) {
             .autoplay = flight.autoplay,
             .paused = flight.paused,
             .tourSeconds = flight.time,
-            .help = flight.help,
-            .creditsOnly = !flight.showHud && !finder.open,
-            .swiss = !detail.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
+            .creditsOnly = !flight.showHud && !ui.searching(),
+            .swiss = !heights.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
                      std::abs(geo.lon - centerLon) < 9,
             .bay = !bay.empty() && geo.alt < 420000. && std::abs(geo.lat - bayLat) < 3. &&
                    std::abs(geo.lon - bayLon) < 4.,
             .forest = o.trees && uniforms.site.w > 0 && geo.alt < 12000.,
             .orbit = flight.orbit.has_value(),
+            .walking = flight.groundHeight.has_value(),
             .target = flight.orbit && flight.orbit->object ? flight.orbit->object->name : std::string_view{},
             .targetM = flight.orbit && flight.orbit->object ? geographic(flight.orbit->focus).alt : 0.,
-            .globe = flight.globe.has_value(),
+            .globe = flight.inMap(),
             .streaming = bool(tiles),
             .online = stream.online,
             .view = flight.view,
@@ -566,39 +803,51 @@ int run(const Options& o, SDL_Window* window) {
             .uploads = stream.uploads,
             .failures = stream.io.failures,
             .clouds = flight.clouds,
-            .search = finder.open ? &finder.places : nullptr,
+            .weather = weatherName(flight.sky.closest()),
+            .station = flight.observations ? observations->label() : std::string_view{},
+            .nightRoads = city.lights > 0,
+            .radiance = city.radiance > 0,
+            .oceanColour = oceanColour,
+            .coastalSurvey = stream.coastalSurvey,
+            .opticalDepth = stream.opticalDepth,
+            .vectorTiles = city.matched,
+            .buildings = city.buildings,
+            .trees = city.trees,
             .traveling = flight.journey.has_value(),
-            .destination = finder.destination ? &*finder.destination : nullptr};
-        auto vertices = makeHud(stats);
-        if (!preload && !window && frame + 1 == end)
+            .destination = ui.destination ? &*ui.destination : nullptr};
+        auto vertices = makeHud(stats, ui, flight);
+        if (!window && frame + 1 == end)
             shot = o.still;
-        if (!preload && !o.sequence.empty()) {
+        if (!o.sequence.empty()) {
             char name[48];
             std::snprintf(name, sizeof(name), "frame-%06d.png", frame);
             shot = o.sequence / name;
         }
-        // Independent PNGs resolve the complete subpixel pattern at one
-        // recorded camera pose. A seek and the corresponding sequence frame
-        // must use identical inputs regardless of previous camera motion.
-        if (!preload && !window && !shot.empty() && !o.msaa) {
+        // A PNG is an independent exposure at one recorded pose. Retain
+        // interactive history for continuous video unless explicitly asked
+        // to supersample each frame. Only the last draw develops the HUD.
+        const int requested = o.samples ? o.samples : o.msaa;
+        if (!window && gpu.temporalEnabled() && (!shot.empty() || (raw.is_open() && requested))) {
+            int samples = requested ? requested : 8;
+            uniforms.metering.z = float(samples);
             gpu.restartHistory();
-            for (int k = 0; k < 7; ++k) {
+            for (int k = 1; k < samples; ++k) {
                 gpu.draw(uniforms, patches, {}, {}, tiles.get());
                 if (tiles)
                     tiles->submitted();
+                if(cities)cities->submitted();
             }
         }
         auto t = gpu.draw(uniforms, patches, vertices, shot, tiles.get(),
-                          (!preload && raw.is_open()) ? &raw : nullptr);
+                          raw.is_open() ? &raw : nullptr);
         if (!t.drawn)
             continue;
         if (tiles)
             tiles->submitted();
-        if (preload)
-            continue;
+        if(cities)cities->submitted();
         const bool saved = !shot.empty() || raw.is_open();
         if (saved && poses.is_open())
-            recordPose(poses, sequence ? frame : 0, flight, geo, {w, h}, o.exposure);
+            recordPose(poses, sequence ? frame : 0, flight, geo, {w, h}, o.exposure,uniforms,station,track);
         shot.clear();
         const double wall = ms(Clock::now() - begin), work = std::max(0., wall - t.waitMs);
         if (window && frame > 0) {
@@ -631,12 +880,14 @@ int run(const Options& o, SDL_Window* window) {
     }
     const double elapsed = ms(Clock::now() - sampleStart);
     auto scene = gpu.objects();
+    auto peak = gpu.peaks();
+    if (peak.people)
+        std::printf("Pedestrians: %u visible, %u peak\n",scene.people,peak.people);
     if (scene.triangles)
         std::printf("Objects: %u buildings (%u detailed), %u trees, %u cars, %u boats, %u casters, %u "
                     "triangles, %u overflows\n",
                     scene.buildings, scene.full, scene.trees, scene.cars, scene.boats, scene.casters,
                     scene.triangles, scene.overflows);
-    auto peak = gpu.peaks();
     if ((o.bench || o.frames > 1) && peak.triangles)
         std::printf("Peak objects: %u buildings, %u trees, %u cars, %u boats, %u casters, %u triangles | %u "
                     "total overflows\n",
@@ -652,6 +903,16 @@ int run(const Options& o, SDL_Window* window) {
                     (unsigned long long)s.evictions, (unsigned long long)s.io.hits,
                     (unsigned long long)s.io.downloads, (unsigned long long)s.io.bytes,
                     (unsigned long long)s.io.failures);
+    }
+    if(cities) {
+        auto c = cities->stats();
+        if (c.radianceWanted)
+            std::printf("VIIRS radiance: %u/%u pages\n", c.radiance, c.radianceWanted);
+        if (c.lightsWanted)
+            std::printf("Night roads: %u/%u pages\n", c.lights, c.lightsWanted);
+        std::printf("City tiles: %u/%u | %u/%u slots | %u buildings, %u trees, %u distant blocks on %u pages | %llu loaded, %llu evicted | %llu cached, %llu downloads, %llu bytes, %llu failures\n",
+            c.matched, c.wanted,c.resident,allCitySlots,c.buildings,c.trees,c.blocks,c.backdrop,(unsigned long long)c.loaded,(unsigned long long)c.evicted,
+            (unsigned long long)c.io.hits,(unsigned long long)c.io.downloads,(unsigned long long)c.io.bytes,(unsigned long long)c.io.failures);
     }
     if (o.bench) {
         gpuMs.insert(gpuMs.end(), remaining.begin(), remaining.end());
@@ -712,11 +973,13 @@ int main(int argc, char** argv) {
         if (options.retina)
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
         std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-            SDL_CreateWindow("Frog Engine  /  Earth", options.size.width, options.size.height, flags),
+            SDL_CreateWindow("Frog Engine  /  Loading Earth...", options.size.width, options.size.height, flags),
             SDL_DestroyWindow);
         if (!window)
             throw std::runtime_error(SDL_GetError());
         SDL_SetWindowMinimumSize(window.get(), 640, 440);
+        SDL_SetWindowProgressState(window.get(), SDL_PROGRESS_STATE_INDETERMINATE);
+        SDL_PumpEvents();
         return frog::run(options, window.get());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "frog: %s\n", e.what());

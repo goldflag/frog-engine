@@ -1,5 +1,8 @@
 #include "district.hpp"
 #include "landmarks.hpp"
+#include "alamo.hpp"
+#include "bay_houses.hpp"
+#include "bay_profiles.hpp"
 #include <algorithm>
 #include <bit>
 #include <fstream>
@@ -9,7 +12,6 @@
 namespace frog {
 namespace {
 namespace fs = std::filesystem;
-constexpr uint32_t shapes[] = {0, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256, 1024};
 constexpr uint32_t featureLimit = 1000000;
 constexpr uint32_t treeLimit = 5000000;
 constexpr float halfWidth = float(bayExtent * .5);
@@ -44,8 +46,10 @@ uint32_t facade(uint32_t seed, const Source& feature, float area) {
     if (feature.color)
         color = feature.color & 0xffffff;
     return color | (house ? 1u << 24 : 0) | (warehouse ? 1u << 25 : 0) | (glass ? 1u << 26 : 0) |
-           (pitched ? 1u << 27 : 0);
+           (pitched ? 1u << 27 : 0) | (feature.flags & 4 ? 1u << 31 : 0);
 }
+
+} // namespace
 
 // A service core must fit the actual outline. Start at the oriented-box
 // centre. On a concave block fall back to the best inscribed ear and shrink
@@ -83,6 +87,7 @@ Float4 equipment(const Point* loop, const uint32_t* indices, uint32_t n, Point p
     return {p.x, p.z, std::min(18.f, .94f * r), 0.};
 }
 
+namespace {
 void addBuildings(const fs::path& path, Terrain terrain, District& out) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     auto bytes = file.tellg();
@@ -102,7 +107,13 @@ void addBuildings(const fs::path& path, Terrain terrain, District& out) {
     out.buildings.reserve(features.size());
     std::vector<uint64_t> identity(out.points.size());
     auto ground = [grid = terrain.bay](Point p) { return float(elevation(grid, p.x, p.z, bayExtent) * .1); };
-    for (const auto& f : features) {
+    auto profiles = bay::readProfile(path.parent_path() / "bay.houses.bin", 0x31424846u,
+                                     std::as_bytes(std::span(features)), features.size(), features.size());
+    for (size_t iFeature = 0; iFeature < features.size(); ++iFeature) {
+        auto f = features[iFeature];
+        bay::Residence home{};
+        if (!profiles.empty() && (f.flags & 46u) == 2u && f.minimum == 0)
+            home.record = profiles[iFeature];
         if (f.n < 3 || f.n > shapes[std::size(shapes) - 1] || f.n > out.points.size() ||
             f.start > out.points.size() - f.n || f.length % 3 || f.length > 3 * (f.n - 2) ||
             f.length > out.triangles.size() || f.index > out.triangles.size() - f.length ||
@@ -153,6 +164,7 @@ void addBuildings(const fs::path& path, Terrain terrain, District& out) {
             continue;
         // Sink foundations through the low side on steep streets, without
         // tilting the window grid. A raised Overture part has a genuine void.
+        f.height = home.height(f.height, f.flags);
         float datum = ground(center);
         if (f.minimum == 0)
             datum = std::max(datum, high - std::min(f.height * .45f, 3.f));
@@ -164,9 +176,18 @@ void addBuildings(const fs::path& path, Terrain terrain, District& out) {
             ++bin;
         uint32_t seed = recipe(f.id);
         auto paint = facade(seed, f, 4 * w * d);
+        auto style = home.describe(seed, f.flags, f.color, f.n, w, d, f.height, paint);
+        if (style && (paint & (1u << 27)) && f.n > 4) {
+            // An ear crossing the ridge needs up to three triangles. Use
+            // the first existing draw with room, retaining the true count.
+            auto required = architecture::roofVertices(f.n, {}, true);
+            while (shapes[bin] * 9 - 6 < required)
+                ++bin;
+        }
         Float4 kit{};
         if (!(paint & (1u << 27)) && f.height > 4.f && ((f.height > 13 || seed % 4 != 0) && f.minimum == 0))
             kit = equipment(loop, out.triangles.data() + f.index, f.n, center);
+        kit.w = float(style);
         out.buildings.push_back(
             {{center.x, top, center.z, std::sqrt(w * w + d * d + dy * dy) + 1.f + kit.z * .28f},
              {axis.x, axis.z, w, d},
@@ -229,17 +250,38 @@ void addGarden(District& out) {
                           1,
                           std::bit_cast<uint32_t>(h)});
 }
-void addTrees(const fs::path& path, District& out) {
+void addTrees(const fs::path& path, District& out, bool street = false) {
     if (!fs::exists(path))
         return;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     auto bytes = file.tellg();
-    if (bytes < 0 || bytes % sizeof(Crown) || size_t(bytes) / sizeof(Crown) > treeLimit)
+    const uint32_t maxCount = street ? 200000 : treeLimit;
+    if (bytes < 0 || bytes % sizeof(Crown) || size_t(bytes) / sizeof(Crown) > maxCount)
         throw std::runtime_error("Invalid canopy data in " + path.string());
     file.seekg(0);
     uint32_t first = uint32_t(out.trees.size());
     read(file, out.trees, size_t(bytes) / sizeof(Crown));
     auto key = [](Crown c) { return (c.position & 0xfe00fe00u); };
+    if (street) {
+        auto records = std::span(out.trees).subspan(first);
+        auto ficus = bay::readProfile(path.parent_path() / "bay.ficus.bin", 0x31464346u,
+                                      std::as_bytes(records), records.size(), (records.size() + 7) / 8);
+        uint32_t previous = 0;
+        for (size_t i = first; i < out.trees.size(); ++i) {
+            const auto c = out.trees[i];
+            uint32_t size = c.traits & 255u;
+            if (size < 12 || size > 119 || (c.traits >> 30u) > 2u || key(c) < previous)
+                throw std::runtime_error("Invalid street tree in " + path.string());
+            previous = key(c);
+            size_t j = i - first;
+            uint32_t profile = c.traits;
+            if (!ficus.empty() && (ficus[j / 8] & (1u << (j & 7))) && !(profile & 0xc0000100u))
+                profile |= 3u << 30;
+            out.trees[i].traits = alamo::streetTree(c.position, profile);
+        }
+        out.table.firstStreetTree = first;
+        out.table.streetTreeCount = uint32_t(out.trees.size()) - first;
+    }
     for (uint32_t i = first; i < out.trees.size();) {
         auto id = key(out.trees[i]);
         auto start = i;
@@ -280,10 +322,10 @@ void sizeForestLists(DrawTable& table, std::span<const Crown> crowns) {
                 limit = std::max(limit, count);
             }
     };
-    // Above cull.comp's 6,500 / 1,090 / 290 metre cutoffs to cover curvature.
+    // Margin over the 6,500 / 460 / 87 metre tree cutoffs covers curvature.
     fit(farTree, 6800);
-    fit(farTree + 1, 1250);
-    fit(farTree + 2, 350);
+    fit(farTree + 1, 620);
+    fit(farTree + 2, 165);
     // Shadow groups stop at 6,900 m. The largest group radius is 232 m.
     fit(passBatches + farTree, 7200);
 }
@@ -317,6 +359,8 @@ District loadDistrict(const fs::path& root, Terrain terrain, bool forests) {
             if (i == 1)
                 addGarden(out);
             addTrees(root / (std::string(charts[i]) + ".trees.bin"), out);
+            if (i == 1)
+                addTrees(root / "bay.street-trees.bin", out, true);
             range.crowns = uint32_t(out.trees.size()) - range.firstTree;
             sizeForestLists(table, std::span{out.trees}.subspan(range.firstTree));
         }
@@ -337,8 +381,11 @@ District loadDistrict(const fs::path& root, Terrain terrain, bool forests) {
             ++draws[passBatches + 15].capacity;
     }
     draws[farTree].vertices = 6;
-    draws[farTree + 1].vertices = 18;
-    draws[farTree + 2].vertices = 144;
+    // tree.vert shares the silhouette and 16 limbs with the close mesh.
+    // branches.glsl adds ten rings, eight roots and sixteen branch groups.
+    constexpr uint32_t boughs = 1 + 16;
+    draws[farTree + 1].vertices = 6 * boughs;
+    draws[farTree + 2].vertices = 6 * (boughs + 10 * 12 + 8 * 6 + 16 * 54);
     for (unsigned i = 0; i < draws.size(); i++) {
         auto& b = draws[i];
         if (i >= passBatches) {
@@ -359,19 +406,42 @@ District loadDistrict(const fs::path& root, Terrain terrain, bool forests) {
     return out;
 }
 
-void frameShadow(Frame& f, bool available, float datum) {
-    bool mountain = f.site.w > 1;
-    if (!available || f.shadow.w <= 0 || f.site.w == 0 || f.sun.y < (mountain ? .16f : .055f) ||
+void frameShadow(Frame& f, bool available, float datum, bool closeMap) {
+    auto beam = f.beamDirection();
+    bool mountain = f.site.w == 2 || f.site.w==3;
+    if (!available || f.shadow.w <= 0 || f.site.w == 0 || beam.y < (mountain ? .16f : .055f) ||
         f.eye.y > 5500.f || (mountain && (f.surfaceOrigin.w < 0 || f.eye.y - datum > 2800.f))) {
         f.shadow = {};
         return;
     }
-    // Project along the sun onto a fixed horizontal datum. Snapping the
+    // Project along the beam onto a fixed horizontal datum. Snapping the
     // origin to a texel keeps a stationary edge still during lateral flight.
     float width = mountain ? 3072.f : 3072.f * (1.f + float(smooth(445., 1370., f.eye.y)));
+    // Keep the metre grid when the atlas changes layout. Fade the outer
+    // extent after the close pass has gone, so the same points cast onto
+    // the same texels on both sides of the switch. shadow.w in (0,1]
+    // stores this extent. Above 1 it stores 1 + close visibility weight.
+    float focus = 0, extent = 1;
+    constexpr float ratio = float(shadowAtlas::farSide) / shadowSize;
+    if (closeMap && f.celestial.z == 0.f) {
+        float agl = std::max(.0f, f.eye.y - datum);
+        float cloud = f.stream.w * f.weather.x *
+                      float(1. - smooth(f.weather.y, f.weather.y + std::max(1.f, f.weather.z), f.eye.y));
+        focus = float((1. - smooth(105., 190., agl)) * smooth(.08, .17, beam.y) *
+                      (1. - smooth(.71, .88, cloud)));
+        if (focus < .001f)
+            focus = 0;
+        float cropped = float((1. - smooth(190., 295., agl)) * smooth(.055, .08, beam.y) *
+                              (1. - smooth(.88, .96, cloud)));
+        extent = std::lerp(1.f, ratio, cropped);
+        // Follow the eye on a bridge or above a rooftop, the ground under
+        // a descending camera.
+        datum += focus * agl * .74f * float(1. - smooth(.1, .85, -f.forwardTime.y));
+    }
     float unit = width / shadowSize;
-    auto center = [&](float p, float d) { return std::round((p + width * .27f * d) / unit) * unit; };
-    f.shadow = {center(f.site.x - datum * f.sun.x / f.sun.y, f.forwardTime.x),
-                center(f.site.y - datum * f.sun.z / f.sun.y, f.forwardTime.z), 1.f / width, 1.f};
+    auto center = [&](float p, float d) { return std::round((p + width * extent * .27f * d) / unit) * unit; };
+    f.shadow = {center(f.site.x - datum * beam.x / beam.y, f.forwardTime.x),
+                center(f.site.y - datum * beam.z / beam.y, f.forwardTime.z),
+                1.f / (focus > 0 ? width * ratio : width), focus > 0 ? 1.f + focus : extent};
 }
 } // namespace frog

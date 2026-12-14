@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy>=2.1,<3", "pillow>=11,<14", "pmtiles>=3.4,<4"]
 # ///
-"""Bake the optional Eiger inset from ranges of two official offline archives."""
+"""Bake the Eiger inset and optionally match the regional Alps to its imagery."""
 
 import argparse
 import math
@@ -15,6 +15,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
+import alps
 import numpy as np
 from alps import EARTH, LAT, LON, OUTPUT, ROOT, N
 from PIL import Image
@@ -30,16 +31,7 @@ ORTHO = "https://data.geo.admin.ch/ch.swisstopo.swissimage/swissimage/ch.swissto
 TERRAIN = "https://download.mapterhorn.com/6-33-22.pmtiles"
 MAX_RANGE = 4 * 1024 * 1024
 EXTENT = 24576
-# 256 pixels at z15 for SWISSIMAGE and 512 at z14 for Mapterhorn.
-WORLD = 2**23
-HALF = EXTENT / 2 / EARTH
-X0 = WORLD * (0.5 + (math.radians(LON) - HALF / math.cos(math.radians(LAT))) / math.tau)
-X1 = WORLD * (0.5 + (math.radians(LON) + HALF / math.cos(math.radians(LAT))) / math.tau)
-
-
-def edge_y(row):
-    lat = math.radians(LAT) + (1 - 2 * row / N) * HALF
-    return WORLD * (0.5 - math.asinh(math.tan(lat)) / math.tau)
+REGIONAL_SIZE = 3072  # central 96 km of the 128 km map, at 31.25 m
 
 
 def replace(path, data):
@@ -145,11 +137,23 @@ def contiguous(tiles):
     return groups
 
 
-def mosaic(heights, offline):
-    zoom = 14 if heights else 15
-    size = WORLD >> zoom
-    xs = range(int(X0 // size), math.ceil(X1 / size))
-    ys = range(int(edge_y(0) // size), math.ceil(edge_y(N) / size))
+def mosaic(heights, offline, *, regional=False):
+    # 256 px JPEG at z12/z15 for SWISSIMAGE, 512 px at z14 for Mapterhorn.
+    zoom, size = (14, 512) if heights else (12 if regional else 15, 256)
+    side = REGIONAL_SIZE if regional else N
+    extent = alps.EXTENT * side / N if regional else EXTENT
+    world = size << zoom
+    half = extent / 2 / EARTH
+    span = half / math.cos(math.radians(LAT))
+    west = world * (0.5 + (math.radians(LON) - span) / math.tau)
+    east = world * (0.5 + (math.radians(LON) + span) / math.tau)
+
+    def edge_y(row):
+        lat = math.radians(LAT) + (1 - 2 * row / side) * half
+        return world * (0.5 - math.asinh(math.tan(lat)) / math.tau)
+
+    xs = range(int(west // size), math.ceil(east / size))
+    ys = range(int(edge_y(0) // size), math.ceil(edge_y(side) / size))
     source = Archive(TERRAIN if heights else ORTHO, offline)
     groups = contiguous(source.locate(zoom, x, y) for x in xs for y in ys)
     total = sum(end - start for start, end, _ in groups)
@@ -181,15 +185,63 @@ def mosaic(heights, offline):
                         img = Image.fromarray(h)
                     grid.paste(img, ((x - xs.start) * size, (y - ys.start) * size))
     x0, y0 = xs.start * size, ys.start * size
-    out = Image.new(grid.mode, (N, N))
+    out = Image.new(grid.mode, (side, side))
     # Lanczos sharpens the colour but can invent ledges at the foot of a cliff.
     kernel = Image.Resampling.BILINEAR if heights else Image.Resampling.LANCZOS
-    for j in range(0, N, 32):
-        box = (X0 - x0, edge_y(j) - y0, X1 - x0, edge_y(j + 32) - y0)
-        out.paste(grid.resize((N, 32), kernel, box=box), (0, j))
+    for j in range(0, side, 32):
+        box = (west - x0, edge_y(j) - y0, east - x0, edge_y(j + 32) - y0)
+        out.paste(grid.resize((side, 32), kernel, box=box), (0, j))
     if heights:
         return np.rint(np.asarray(out)).astype("<u2")
     return np.asarray(out.convert("RGBA"))
+
+
+def regional_ortho(offline):
+    # Always start from the original EOX tiles, never the last blended bake.
+    # The Alps tool cached these when building the terrain. A cache miss
+    # should not trigger 1,560 unexpected downloads.
+    dem = np.memmap(OUTPUT / "alps.h16.bin", "<u2", "r", shape=(N, N))
+    base = alps.imagery(None, True).copy()
+    photo = mosaic(False, offline, regional=True)
+    size = REGIONAL_SIZE
+    margin = (N - size) // 2
+    region = base[margin:-margin, margin:-margin]
+    terrain = dem[margin:-margin, margin:-margin]
+
+    def fade(t):
+        f = np.clip(t, 0, 1)
+        return f * f * (3 - 2 * f)
+
+    # Fade continuously back to satellite colour before the chart edge.
+    # Retain the cloudless mosaic over northern Italy. SWISSIMAGE outside
+    # the main survey has abrupt colour changes and patches of cloud there.
+    x = (np.arange(size, dtype=np.float32) + 0.5 - size / 2) * (alps.EXTENT / N / 1000)
+    lateral = fade((48 - np.abs(x)) / 20)
+    south = 36 - 15 * fade((x - 5) / 18)
+    for j in range(0, size, 64):
+        z = x[j : j + 64, None]
+        weight = lateral * fade((48 + z) / 20) * fade((south - z) / 14)
+        # In the lower valleys the two surveys use different vegetation
+        # colours. Keep the satellite palette away from the inner chart.
+        core = fade((23 - np.maximum(np.abs(x), np.abs(z))) / 14)
+        alpine = fade((terrain[j : j + 64].astype(np.float32) - 490) / 1470)
+        weight *= 0.22 + 0.78 * np.maximum(core, alpine)
+        src = photo[j : j + 64, :, :3].astype(np.float32)
+        dst = region[j : j + 64, :, :3]
+        dst[:] = np.rint(dst + weight[:, :, None] * (src - dst))
+    return base
+
+
+def verify_regional():
+    alps.verify()
+    rgba = np.memmap(OUTPUT / "alps.rgba.bin", np.uint8, "r", shape=(N, N, 4))
+    # The 2016 satellite map alone clips a fifth of the crest to white.
+    # Check that moraine and snowfield detail made it into the blend.
+    summit = rgba[1680:2400, 1680:2400, :3]
+    clipped = np.mean(summit.min(axis=2) >= 245)
+    if clipped > 0.05:
+        raise ValueError("Missing SWISSIMAGE coverage on the main divide")
+    print(f"  Near-white coverage in the central 22.5 km: {clipped:.2%}")
 
 
 def verify():
@@ -225,9 +277,16 @@ def main():
         action="store_true",
         help="Check the existing terrain and imagery without network access",
     )
+    parser.add_argument(
+        "--regional",
+        action="store_true",
+        help="Also match alps.rgba.bin to the inset using the prepared Alps cache",
+    )
     args = parser.parse_args()
     if args.verify:
         verify()
+        if args.regional:
+            verify_regional()
         return
     OUTPUT.mkdir(exist_ok=True)
     for typ in ["rgba", "h16"]:
@@ -236,6 +295,9 @@ def main():
         replace(path, a)
         print(f"{path.name}  {a.nbytes} bytes  {sha256(a).hexdigest()}", flush=True)
     verify()
+    if args.regional:
+        alps.write("rgba", regional_ortho(args.offline))
+        verify_regional()
 
 
 if __name__ == "__main__":

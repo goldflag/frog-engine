@@ -15,15 +15,20 @@ struct Scored {
 int wrap(int col, int z) {
     return col & ((1 << z) - 1);
 }
-double tileLatitude(double row, int zoom) {
-    return std::atan(std::sinh((.5 - row / (1 << zoom)) * tau)) / rad;
-}
-bool coveredByAlps(TileKey k) {
-    // Exclude only tiles entirely inside the full-strength area of the local layer.
-    Vec3 nw = chart({tileLatitude(k.y, k.z), 360. * k.x / (1 << k.z) - 180., 0});
-    Vec3 se = chart({tileLatitude(k.y + 1, k.z), 360. * (k.x + 1) / (1 << k.z) - 180., 0});
-    return nw.x >= -49000. && nw.z >= -49000. && se.x <= 49000. && se.z <= 49000.;
-}
+// Project each regional chart just once. Only tiles wholly inside its
+// full-strength area may be dropped, including at the transition corners.
+struct ChartBounds {
+    TileCoord nw, se;
+    ChartBounds(double lat, double lon, double edge) {
+        double dy = edge / (radius * rad), dx = dy / std::cos(lat * rad);
+        nw = mercator({lat + dy, lon - dx, 0.}, 0);
+        se = mercator({lat - dy, lon + dx, 0.}, 0);
+    }
+    bool covers(TileKey k) const {
+        double n = 1 << k.z;
+        return k.x >= n * nw.x && k.y >= n * nw.y && k.x + 1 <= n * se.x && k.y + 1 <= n * se.y;
+    }
+};
 bool contains(const Page& page, TileKey k) {
     return page.layer && page.x == uint32_t(k.x) && page.y == uint32_t(k.y);
 }
@@ -38,12 +43,12 @@ TileCoord mercator(Geo at, int z) {
 int pageIndex(TileKey k) {
     return (k.z - minZoom) * 64 + (k.y & 7) * 8 + (k.x & 7);
 }
-std::vector<TileKey> selectTiles(const Camera& cam, int width, int height, bool local) {
+std::vector<TileKey> selectTiles(const Camera& cam, int width, int height, bool hasAlps, bool hasBay) {
     auto g = geographic(cam.eye);
     Vec3 c = chart(g);
     if (g.alt >= 4500000. || std::abs(g.lat) > limit || cam.pitch > cam.fov * .6 || !width || !height)
         return {};
-    if (local && std::max(std::abs(c.x), std::abs(c.z)) < 16000. && g.alt < 9000.)
+    if (hasAlps && std::max(std::abs(c.x), std::abs(c.z)) < 16000. && g.alt < 9000.)
         return {};
     const double scale = radius * tau * std::cos(g.lat * rad);
     const double vfov = std::tan(cam.fov * .5);
@@ -60,6 +65,7 @@ std::vector<TileKey> selectTiles(const Camera& cam, int width, int height, bool 
     double aim = std::clamp((g.alt - 800.) * tilt / std::max(.14, down), 0., 130000.);
     std::vector<Scored> list;
     list.reserve(320);
+    static const ChartBounds alps{centerLat, centerLon, 49000.}, bay{bayLat, bayLon, 10800.};
     for (int z = minZoom; z <= zmax; ++z) {
         double span = scale / (1 << z);
         auto [px, py] = mercator(g, z);
@@ -70,7 +76,7 @@ std::vector<TileKey> selectTiles(const Camera& cam, int width, int height, bool 
                 if (y < 0 || y >= (1 << z))
                     continue;
                 TileKey key{z, wrap(x, z), y};
-                if (local && coveredByAlps(key))
+                if ((hasAlps && alps.covers(key)) || (hasBay && bay.covers(key)))
                     continue;
                 double dx = x + .5 - px, dy = y + .5 - py;
                 double forward = fwdX * dx + fwdY * dy, side = std::abs(fwdX * dy - fwdY * dx);
@@ -85,13 +91,18 @@ std::vector<TileKey> selectTiles(const Camera& cam, int width, int height, bool 
                 double d = std::hypot(side * .88, forward - target);
                 if (d > 3.65 && !near)
                     continue;
-                double priority = d + .115 * (z - minZoom) + (near ? -.32 : 0.);
-                if (z <= 8)
-                    priority -= .24;
+                // Keep the complete ancestor chain under the aircraft even in
+                // grazing views, where the screen centre may be kilometres away.
+                // Resolve that column coarse to fine, then fill the view cone.
+                double priority = d + .085 * (z - minZoom) - (near ? .32 : 0.);
+                if (x == int(px) && y == int(py))
+                    priority = -2. + .08 * (z - minZoom);
+                else if (near)
+                    priority = std::min(priority, std::hypot(dx, dy) + .2);
                 list.push_back({key, priority});
             }
     }
-    std::sort(list.begin(), list.end(), [](auto a, auto b) { return a.score < b.score; });
+    std::stable_sort(list.begin(), list.end(), [](auto a, auto b) { return a.score < b.score; });
     std::vector<TileKey> keys;
     for (auto s : list) {
         if (keys.size() == requestLimit)
@@ -126,11 +137,12 @@ void TileSet::request() {
     status.matched = status.wanted - int(missing.size());
     io->request(missing);
 }
-void TileSet::tick(const Camera& cam, int width, int height, bool hasAlps, double dt, bool immediate) {
+void TileSet::tick(const Camera& cam, int width, int height, bool hasAlps, double dt, bool immediate,
+                   bool hasBay) {
     ++frame;
     rescan -= dt;
     if (rescan <= 0 || immediate) {
-        auto next = selectTiles(cam, width, height, hasAlps);
+        auto next = selectTiles(cam, width, height, hasAlps, hasBay);
         if (next != wanted)
             dirty = true;
         wanted = std::move(next);
@@ -172,7 +184,9 @@ void TileSet::tick(const Camera& cam, int width, int height, bool hasAlps, doubl
     status.uploads = pending;
 }
 void TileSet::rebuild() {
+    ++generation;
     table.fill({});
+    status.coastalSurvey = status.opticalDepth = false;
     // Modulo indexing is collision free in a seven-by-seven window. Retain
     // previously seen outer pages until their slot is needed by a closer one.
     for (int i = 0; i < capacity; ++i) {
@@ -180,21 +194,31 @@ void TileSet::rebuild() {
         if (!e.data)
             continue;
         TileKey k = e.data->key;
+        if ((e.data->coastalSurvey || e.data->opticalDepth) &&
+            std::find(wanted.begin(), wanted.end(), k) != wanted.end()) {
+            status.coastalSurvey |= e.data->coastalSurvey;
+            status.opticalDepth |= e.data->opticalDepth;
+        }
         auto& page = table[pageIndex(k)];
         if (page.layer && entries[(page.layer & 255) - 1].touched > e.touched)
             continue;
         uint32_t alpha = uint32_t(std::round(255 * smooth(0., 1., e.alpha)));
-        page = {uint32_t(k.x), uint32_t(k.y), uint32_t(i + 1) | (alpha << 8), 0};
+        auto mask=e.data->masked ? Page::maskFlag : e.data->bathymetry ? Page::depthFlag : 0u;
+        if (e.data->bathymetry && e.data->opticalDepth)
+            mask |= Page::opticalFlag;
+        page = {uint32_t(k.x), uint32_t(k.y), uint32_t(i + 1) | (alpha << 8) | mask, 0};
     }
-    for (int j = 0; j < tableSize; ++j) {
-        Page& p = table[j];
+    for (int z = minZoom; z <= maxZoom; ++z)
+        updatePageEdges(std::span<Page,64>(table.data() + (z - minZoom) * 64, 64), z);
+}
+void updatePageEdges(std::span<Page,64> table, int z) {
+    for (Page& p : table) {
         if (!p.layer)
             continue;
         auto weight = [&](int dx, int dy) -> uint32_t {
-            int z = j / 64 + minZoom;
             TileKey n{z, wrap(int(p.x) + dx, z), int(p.y) + dy};
-            const auto& other = table[pageIndex(n)];
-            return contains(other, n) ? (other.layer >> 8) : 0u;
+            const auto& other = table[(n.y & 7)*8 + (n.x & 7)];
+            return contains(other, n) ? ((other.layer >> 8)&255u) : 0u;
         };
         p.edges = weight(-1, 0) | (weight(1, 0) << 8) | (weight(0, -1) << 16) | (weight(0, 1) << 24);
     }
@@ -206,10 +230,38 @@ int TileSet::zoomAt(Geo at) const {
     auto [x, y] = mercator(at, maxZoom);
     for (int z = maxZoom; z >= minZoom; --z) {
         TileKey key{z, int(x) >> (maxZoom - z), int(y) >> (maxZoom - z)};
-        if (contains(table[pageIndex(key)], key))
-            return z;
+        const auto& page=table[pageIndex(key)];
+        if (!contains(page, key))continue;
+        if (page.layer & Page::maskFlag){
+            double step=1<<(maxZoom-z);
+            if(entries[(page.layer&255u)-1].data->confidence(x/step-key.x,y/step-key.y)<.5)continue;
+        }
+        return z;
     }
     return 0;
+}
+
+std::optional<HeightLayer::Pixel> TileSet::waterSample(Geo at) const {
+    if (std::abs(at.lat) >= limit || !status.resident)
+        return std::nullopt;
+    auto p = mercator(at,maxZoom);
+    // Approximately 5 to 19 metres at the equator. A lower zoom can
+    // turn even the centre of the water into a mixture of both banks.
+    for (int z=maxZoom; z>=13; --z) {
+        double x=p.x/(1<<(maxZoom-z)), y=p.y/(1<<(maxZoom-z));
+        TileKey key{z,int(x),int(y)};
+        const auto& page=table[pageIndex(key)];
+        if (!contains(page,key))continue;
+        const auto& tile=*entries[(page.layer&255)-1].data;
+        if(tile.confidence(x-key.x,y-key.y)<.5)continue;
+        const auto& photo=tile.rgba;
+        if (photo.size()!=tilePixels*4)continue;
+        int u=std::clamp(int((x-key.x)*tileWidth),0,tileWidth-1);
+        int v=std::clamp(int((y-key.y)*tileWidth),0,tileWidth-1);
+        auto pos=(v*tileWidth+u)*4;
+        return Pixel{photo[pos],photo[pos+1],photo[pos+2]};
+    }
+    return std::nullopt;
 }
 
 double overviewAltitude(Geo at, bool hasAlps, const TileSet* tiles) {
@@ -243,15 +295,17 @@ double TileSet::sample(Geo at, double distance, double base) const {
             return std::lerp(((page.edges >> shift) & 255) / 255., 1., smooth(0., .12, d));
         };
         double alpha = std::min(
-            {(page.layer >> 8) / 255., blend(0, u), blend(8, 1. - u), blend(16, v), blend(24, 1. - v)});
+            {((page.layer >> 8)&255) / 255., blend(0, u), blend(8, 1. - u), blend(16, v), blend(24, 1. - v)});
         alpha *= smooth(z - 1., z, maxZ) * (1. - smooth(84.7, limit, std::abs(at.lat)));
-        const auto& h = entries[(page.layer & 255) - 1].data->heights;
+        const auto& tile=*entries[(page.layer & 255) - 1].data;
+        if (tile.masked) alpha*=tile.confidence(u,v);
+        const auto& h = tile.heights;
         double tx = std::clamp(u * 256. - .5, 0., 255.), ty = std::clamp(v * 256. - .5, 0., 255.);
         int i = std::min(int(tx), 254), j = std::min(int(ty), 254);
         auto row = [&](int r) {
             return std::lerp(double(h[r * 256 + i]), double(h[r * 256 + i + 1]), tx - i);
         };
-        result += parent * alpha * std::lerp(row(j), row(j + 1), ty - j);
+        result += parent * alpha * tile.surfaceMetres(std::lerp(row(j), row(j + 1), ty - j));
         parent *= 1. - alpha;
     }
     return result + parent * base;

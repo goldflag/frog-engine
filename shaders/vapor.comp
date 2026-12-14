@@ -1,0 +1,55 @@
+#version 450
+// Seed a periodic, multichannel volume once, on the device. Separate smooth
+// weather, turbulent body, voids and curl fields allow erosion to change
+// independently of coverage. This volume is not a baked cloud.
+layout(local_size_x=4, local_size_y=4, local_size_z=4) in;
+layout(binding=43, rgba8) uniform writeonly image3D vapor;
+
+vec3 random3(ivec3 cell, int side, uint seed) {
+    uvec3 a = uvec3((cell + side) % side);
+    uint code = a.x + 128u * (a.y + 128u * a.z) + seed;
+    code ^= code >> 16;
+    code *= 0x7feb352du;
+    code ^= code >> 15;
+    code *= 0x846ca68bu;
+    code ^= code >> 16;
+    return (vec3(uvec3(code,code>>10,code>>20)&1023u)+.5) / 1024.;
+}
+float gradient(vec3 p,int side,uint seed) {
+    vec3 q = p*float(side);
+    ivec3 base = ivec3(floor(q));
+    vec3 f = fract(q);
+    vec3 s = f*f*f*(f*(f*6.-15.)+10.);
+    float sum=0.;
+    for(int i=0;i<8;i++) {
+        ivec3 offset=ivec3(i,i>>1,i>>2)&1;
+        vec3 g=normalize(random3(base+offset,side,seed)-.5);
+        vec3 blend=mix(1.-s,s,vec3(offset));
+        sum+=dot(g,f-vec3(offset))*blend.x*blend.y*blend.z;
+    }
+    return sum;
+}
+float billow(vec3 p,int side,uint seed) {
+    vec3 q=p*float(side);
+    ivec3 base=ivec3(floor(q));
+    vec3 f=fract(q);
+    float nearest=1.;
+    for(int i=0;i<27;i++){
+        ivec3 offset=ivec3(i%3,(i/3)%3,i/9)-1;
+        vec3 delta=vec3(offset)+random3(base+offset,side,seed)-f;
+        nearest=min(nearest,dot(delta,delta));
+    }
+    return 1.-sqrt(nearest);
+}
+void main() {
+    ivec3 voxel=ivec3(gl_GlobalInvocationID);
+    vec3 p=(vec3(voxel)+.5)/vec3(imageSize(vapor));
+    float body=gradient(p,4,1431u)+.54*gradient(p,8,13399u)+.29*gradient(p,16,447903u)
+               +.15*gradient(p,32,3516319u)+.079*gradient(p,64,1772u);
+    float twist=gradient(p,5,991321u)+.54*gradient(p,10,11921u)+.23*gradient(p,20,7211u);
+    vec4 cavities=vec4(billow(p,4,210126u),billow(p,9,559210u),
+                        billow(p,18,89994u),billow(p,37,104784u));
+    float thermal=dot(cavities,vec4(.66,.22,.085,.035));
+    float frost=dot(cavities.yzw,vec3(.63,.25,.12));
+    imageStore(vapor,voxel,clamp(vec4(.50+.94*body,thermal,frost,.50+.96*twist),0.,1.));
+}

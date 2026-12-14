@@ -21,6 +21,8 @@ struct DeckPanel {
 struct Fixture {
     Vec3 point;
     bool red;
+    bool wheel{}; // orbiting rim lamp, in the unrotated London Eye mesh
+    float strip{}; // vertical light run above point in metres, or zero for one lamp
 };
 struct Landmark {
     std::vector<LandmarkVertex> vertices;
@@ -28,6 +30,8 @@ struct Landmark {
     std::vector<DeckPanel> panels;
     std::vector<Fixture> lights;
     std::string_view name;
+    // Decorative trim only. Zero keeps a complete silhouette at any distance.
+    float maxPixelMetres{};
 };
 
 // Each mesh is a spatially compact unit of visibility. Indices start at zero per mesh.
@@ -42,6 +46,6 @@ struct LandmarkPin {
 };
 std::vector<LandmarkPin> landmarkPins();
 std::vector<Plant> rooftopGarden();
-std::vector<Landmark> landmarks();
+std::vector<Landmark> landmarks(std::span<const uint16_t> bayGround = {});
 bool replacesFootprint(float x, float z, float height);
 } // namespace frog

@@ -5,7 +5,8 @@
 #include <string_view>
 
 namespace frog {
-class Places;
+struct Flight;
+struct Explorer;
 struct Place;
 
 // Pixel coordinates from the upper left. RGB is linear, alpha is straight.
@@ -13,6 +14,7 @@ struct HudVertex {
     float x, y, u, v, r, g, b, a;
 };
 
+inline constexpr int hudCapacity = 32768;
 inline constexpr int hudAtlasWidth = 1024;
 inline constexpr int hudAtlasHeight = 512;
 
@@ -25,7 +27,7 @@ struct HudStats {
     double memoryMiB{}; // renderer allocations
     bool autoplay{}, paused{};
     double tourSeconds{};
-    bool help{}, creditsOnly{}, swiss{}, bay{}, forest{}, orbit{};
+    bool creditsOnly{}, swiss{}, bay{}, forest{}, orbit{}, walking{};
     std::string_view target;
     double targetM{};
     bool globe{}, streaming{}, online{};
@@ -34,14 +36,15 @@ struct HudStats {
     int uploads{};
     std::uint64_t failures{};
     bool clouds{true};
-    const Places* search{};
+    std::string_view weather{}, station{};
+    bool nightRoads{}, radiance{}, oceanColour{}, coastalSurvey{}, opticalDepth{};
+    unsigned vectorTiles{}, buildings{}, trees{};
     bool traveling{};
     const Place* destination{};
 };
-int searchRow(float width, float height, float x, float y);
 
 // Draw with a triangle list, SRC_ALPHA / ONE_MINUS_SRC_ALPHA, and data/hud.r8
 // as a linearly filtered R8_UNORM atlas on binding 3. All geometry is in pixels.
-std::vector<HudVertex> makeHud(const HudStats& stats);
+std::vector<HudVertex> makeHud(const HudStats& stats, Explorer&, const Flight&);
 
 } // namespace frog

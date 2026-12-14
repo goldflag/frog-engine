@@ -33,6 +33,37 @@ struct Mirror {
         require(stats.io.ready + stats.io.active <= 32, "decoder budget");
     }
 };
+void checkDetailFallback() {
+    Scratch seed;
+    // Near the antimeridian, away from all edge fades at both zooms.
+    constexpr double side = 1 << 15;
+    Geo eye{std::atan(std::sinh(360. * rad * 1.5 / side)) / rad, 180. - 360. * 2.5 / side, 250.};
+    Camera cam{position(eye.lat, eye.lon, eye.alt), 90 * rad, -18 * rad};
+    for (int z : {13, 15}) {
+        TileKey key{z, ((1 << 15) - 3) >> (15 - z), ((1 << 14) - 2) >> (15 - z)};
+        write(path(seed.path, key), fixture(key));
+        TileSet tiles({}, false, seed.path, 0);
+        Mirror gpu;
+        waitFor(
+            [&] {
+                tiles.tick(cam, 1440, 900, false, 0., true);
+                gpu.submit(tiles);
+                return tiles.zoomAt(eye) == z && tiles.stats().loaded == (z == 13 ? 1u : 2u);
+            },
+            "missing offline detail at the date line");
+        // The west half of the fixture is 1234.5 m and the east half is
+        // sea level. At z15 the eye bisects those samples. At z13 both
+        // taps stay on the plateau, including when z14 is absent.
+        const double height = tiles.sample(eye, 0., -500.);
+        require(std::abs(height - (z == 13 ? 1234.5 : 617.25)) < .001, "fractional detail at the date line");
+        require(std::abs(tiles.sample(eye, 20000., -500.) - 1234.5) < .001,
+                "distant parent across missing z14");
+        Geo east = eye;
+        east.lon += 360. * .25 / side;
+        require(tiles.sample(east, 0., -500.) == (z == 13 ? 1234.5 : .0), "sample uses sharpest terrain");
+        require(!tiles.stats().io.downloads && !tiles.stats().io.failures, "offline high zoom is optional");
+    }
+}
 void exercise() {
     Scratch seed;
     // 45 degrees of longitude moves every level by a multiple of eight,
@@ -92,6 +123,7 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        checkDetailFallback();
         exercise();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

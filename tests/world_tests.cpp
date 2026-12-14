@@ -144,6 +144,67 @@ void checkGlobe() {
     require(globalHeight(dem, {90., 22., 0.}) == 400 && globalHeight(dem, {-90., 22., 0.}) == 400,
             "pole clamp");
 }
+void checkMapAnchor() {
+    constexpr double aspect = 1.6;
+    for (double lat : {-89.999, -30., 45., 90.})
+        for (double height : {150., 180000., 15700000.})
+            for (double yaw : {0., 89., 231.}) {
+                Orbit orbit{position(lat, 179.999, 0.), yaw * rad, -40. * rad, height, height, {}};
+                MapAnchor grab;
+                Camera camera;
+                orbit.applyMap(camera, {}, grab, 0.);
+                auto initial = camera;
+                grab.grab(camera, {}, .08, .1, aspect);
+                require(grab.anchor.has_value(), "oblique pick on visible surface");
+                orbit.rebase(camera, *grab.anchor);
+                Vec3 p = position(grab.anchor->lat, grab.anchor->lon, grab.anchor->alt);
+                orbit.applyMap(camera, {}, grab, 1. / 60.);
+                require(length(initial.eye - camera.eye) < .001 &&
+                            length(initial.right() - camera.right()) < 1.e-7,
+                        "press does not move camera at a pole");
+                grab.move(-.067, .15, aspect);
+                orbit.goal = .5 * orbit.range;
+                for (int i = 0; i < 40; ++i) {
+                    orbit.applyMap(camera, {}, grab, 1. / 60.);
+                    require(length(unit(p - camera.eye) - camera.ray(-.067, .15, aspect)) < 1.e-7,
+                            "tilted drag and zoom preserve anchor across meridians");
+                }
+            }
+    for (double lat : {-90., 90.}) {
+        Camera cam{position(lat, 179.99, 1000.), 90. * rad, -90. * rad, 49. * rad};
+        Globe globe(cam);
+        globe.grab(cam, {}, -.1, -.13, 1.5);
+        require(globe.anchor.has_value(), "grab across polar meridians");
+        for (int i = 0; i <= 120; ++i) {
+            Vec3 right = cam.right();
+            double t = i / 120.;
+            globe.move(std::lerp(-.1, -.08, t), std::lerp(-.13, .2, t), 1.5);
+            globe.apply(cam, {}, 1. / 60.);
+            require(length(cam.right() - right) < .001, "no meridian flip during polar drag");
+        }
+    }
+    struct Level : HeightLayer {
+        double height = 100.;
+        double sample(Geo, double, double) const override { return height; }
+    } layer;
+    Terrain terrain{};
+    terrain.pages = &layer;
+    Camera cam;
+    MapAnchor pointer;
+    Orbit orbit{position(53., 1., 100.), 30 * rad, -30 * rad, 500., 500., {}};
+    orbit.applyMap(cam, terrain, pointer, 0.);
+    pointer.grab(cam, terrain, .33, .25, aspect);
+    require(pointer.anchor.has_value(), "pick before streaming update");
+    auto location = *pointer.anchor;
+    orbit.rebase(cam, location);
+    auto before = geographic(cam.eye).alt;
+    layer.height += 200.;
+    orbit.applyMap(cam, terrain, pointer, 1. / 60.);
+    auto point = position(location.lat, location.lon, layer.height);
+    require(std::abs(geographic(cam.eye).alt - before - 200.) < .001 &&
+                length(unit(point - cam.eye) - cam.ray(.33, .25, aspect)) < 1.e-7,
+            "new elevation moves the camera with the grabbed point");
+}
 void checkReprojection() {
     auto a = frameOf(tour(0, 34), 1440, 900, 34, 1, 1, 0);
     auto b = frameOf(tour(0, 34.01), 1440, 900, 34.01, 1, 1, 0);
@@ -163,6 +224,28 @@ void checkReprojection() {
         y += f.sampleInfo.y;
     }
     require(x == 0 && y == 0, "unbiased jitter sequence");
+    for (unsigned n = 1; n <= 128; ++n) {
+        x = y = 0;
+        bool used[128]{};
+        double resolved = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            auto f = a;
+            f.metering.z = float(n);
+            f.cloudHistory.w = 1.f;
+            reproject(f, skip, i);
+            auto sample = f.sampleInfo;
+            x += sample.x;
+            y += sample.y;
+            auto k = unsigned((sample.y + .5f) * n);
+            require(k < n && !used[k] && std::abs(sample.x) < .5f && std::abs(sample.y) < .5f,
+                    "each frozen sample occupies a separate pixel stratum");
+            used[k] = true;
+            require(f.cloudHistory.w == 0 && sample.w == float(i), "independent frozen cloud march");
+            resolved = resolved * sample.z + i * (1. - sample.z);
+        }
+        require(std::abs(x) < 1e-5 && std::abs(y) < 1e-5, "centred exposure at every sample count");
+        require(std::abs(resolved - (n - 1.) * .5) < 1e-4, "equal weights throughout a frozen exposure");
+    }
 }
 void checkTours() {
     for (int landmark : {1, 2, 3, 4, 9}) {
@@ -185,6 +268,14 @@ void checkTours() {
             };
             require(std::abs(depth(.5) - 1) < 1e-6 && std::abs(depth(75000000)) < 1e-10,
                     "reversed Z endpoints");
+            auto mirror = f.mirrorView;
+            require(mirror.x > 0.f && mirror.x < 1.f && mirror.y > 0.f &&
+                        std::abs(mirror.y*mirror.w+mirror.z+1.f)<1.e-5f &&
+                        (1.f-mirror.z)/mirror.y > 1.15f,"reflection guard band");
+            if (f.upTan.y > .001f) {
+                float level = f.forwardTime.y / (f.upTan.w*f.upTan.y);
+                require(mirror.w <= std::max(level,-1.f),"mirror clipped the horizon");
+            }
             require(std::abs(length(sunlight(s / 10.)) - 1) < 1e-10, "solar direction");
         }
     }
@@ -198,5 +289,6 @@ int main() {
     checkReprojection();
     checkTours();
     checkGlobe();
+    checkMapAnchor();
     std::cout << "World checks passed\n";
 }

@@ -1,8 +1,11 @@
 #include "gpu_internal.hpp"
 
 namespace frog {
+namespace {
+constexpr unsigned postBindings = 9;
+}
 void Gpu::Impl::initTemporal() {
-    std::array<VkDescriptorSetLayoutBinding, 5> entries{};
+    std::array<VkDescriptorSetLayoutBinding, postBindings> entries{};
     for (unsigned i = 0; i < entries.size(); i++) {
         entries[i].binding = i;
         entries[i].descriptorCount = 1;
@@ -44,9 +47,14 @@ void Gpu::Impl::bindTemporal() {
             {nearest, s.scene.view, sampled},
             {nearest, s.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
             {linear, slots[i ^ 1].history.view, sampled},
-            {linear, s.history.view, sampled}};
-        VkWriteDescriptorSet write[5]{};
-        for (unsigned k = 0; k < 5; k++) {
+            {linear, s.history.view, sampled},
+            {linear, s.lens.view, sampled},
+            {linear, s.halo.view, sampled},
+            {nearest, slots[i ^ 1].meter.view, sampled},
+            {nearest, s.meter.view, sampled}};
+        static_assert(std::size(images) + 1 == postBindings);
+        VkWriteDescriptorSet write[postBindings]{};
+        for (unsigned k = 0; k < postBindings; k++) {
             auto& w = write[k];
             w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = s.post;
@@ -60,7 +68,7 @@ void Gpu::Impl::bindTemporal() {
                 w.pImageInfo = &images[k - 1];
             }
         }
-        vkUpdateDescriptorSets(device, 5, write, 0, nullptr);
+        vkUpdateDescriptorSets(device, postBindings, write, 0, nullptr);
     }
     historyFrames = 0;
     historyReady = false;
@@ -77,34 +85,57 @@ void Gpu::Impl::resolve(Slot& s, Image& target) {
     constexpr auto tests =
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     vkCmdEndRendering(cmd);
+    mark(s,Scene);
     barrier(cmd, s.scene, color, sampled, output, frag, write, read);
     barrier(cmd, s.depth, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, tests, frag,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, read);
     if (!historyReady) {
         barrier(cmd, slots[current ^ 1].history, VK_IMAGE_LAYOUT_UNDEFINED, sampled,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, frag, 0, read);
+        barrier(cmd, slots[current ^ 1].meter, VK_IMAGE_LAYOUT_UNDEFINED, sampled,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, frag, 0, read);
         historyReady = true;
     }
-    // History read by the previous submission must complete before this
-    // frame overwrites it. They can be in flight on the queue together.
-    barrier(cmd, s.history, VK_IMAGE_LAYOUT_UNDEFINED, color, frag, output, 0, write);
     VkRenderingAttachmentInfo dest{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    dest.imageView = s.history.view;
     dest.imageLayout = color;
     dest.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     dest.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo pass{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    pass.renderArea.extent = {extentPx.width, extentPx.height};
     pass.layerCount = 1;
     pass.colorAttachmentCount = 1;
     pass.pColorAttachments = &dest;
     constexpr auto graphics = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    vkCmdBeginRendering(cmd, &pass);
-    vkCmdBindPipeline(cmd, graphics, pipelines[Resolve]);
+    auto viewport = [&](VkExtent2D size) {
+        pass.renderArea.extent = size;
+        VkViewport view{0, 0, float(size.width), float(size.height), 0, 1};
+        vkCmdSetViewport(cmd, 0, 1, &view);
+        vkCmdSetScissor(cmd, 0, 1, &pass.renderArea);
+    };
+    auto filter = [&](Image& destImage, VkExtent2D size, RenderPass stage) {
+        // Resolve follows any previous frame's history read. Lens follows
+        // this frame's read of the temporary indirect image.
+        barrier(cmd, destImage, stage == Lens ? sampled : VK_IMAGE_LAYOUT_UNDEFINED, color,
+                frag, output, stage == Lens ? read : 0, write);
+        dest.imageView = destImage.view;
+        viewport(size);
+        vkCmdBeginRendering(cmd, &pass);
+        vkCmdBindPipeline(cmd, graphics, pipelines[stage]);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        barrier(cmd, destImage, color, sampled, output, frag, write, read);
+    };
+    auto size = reduce4(extentPx.width, extentPx.height);
     vkCmdBindDescriptorSets(cmd, graphics, postLayout, 0, 1, &s.post, 0, nullptr);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
-    barrier(cmd, s.history, color, sampled, output, frag, write, read);
+    // Until the lens reduction, this quarter-size image is free scratch
+    // space for the horizon integral. Resolve reads and depth-filters it.
+    filter(s.lens, size, Indirect);
+    filter(s.history, {extentPx.width, extentPx.height}, Resolve);
+    mark(s,Temporal);
+    // Develop the lens from the resolved image, outside the history loop.
+    filter(s.lens, size, Lens);
+    filter(s.halo, reduce4(size.width, size.height), Halo);
+    filter(s.meter, {1, 1}, Meter);
+    viewport({extentPx.width, extentPx.height});
     // The first layout transition of an acquired image must be ordered
     // after the queue wait at COLOR_ATTACHMENT_OUTPUT.
     barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, color, output, output, 0, write);

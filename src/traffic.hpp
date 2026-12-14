@@ -8,6 +8,7 @@ struct Vehicle {
     float x, y, z;    // contact point, in Bay chart metres
     float yaw, pitch; // radians, clockwise from north and positive nose up
     uint32_t color, model;
+    float roll{}; // radians around local +Z, positive when right wheels are higher
 };
 
 // Models face local -Z with tyres at y = 0. The white panels tagged by

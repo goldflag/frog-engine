@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sea_grid.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 39, std430) readonly buffer Spectrum {
+    vec4 data[];
+} waves;
+layout(set = 0, binding = 38, rgba16f) uniform writeonly image2DArray sea;
+
+vec4 displacement(ivec3 p) {
+    return waves.data[(p.z * waveSide + (p.y & 255)) * waveSide + (p.x & 255)];
+}
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    vec4 v = displacement(p);
+    vec3 x = (displacement(p + ivec3(1, 0, 0)) - displacement(p - ivec3(1, 0, 0))).xyz;
+    vec3 z = (displacement(p + ivec3(0, 1, 0)) - displacement(p - ivec3(0, 1, 0))).xyz;
+    float scale = float(waveSide) / (2. * seaPeriods()[p.z]);
+    x *= scale;
+    z *= scale;
+    // Choppy displacement narrows crests and widens troughs. Differentiate
+    // the displaced parametric surface, including the cross derivative.
+    float chop = mix(1.03, 1.76, smoothstep(2., 17., length(frame.wind.xy)));
+    vec2 tx = vec2(1., 0.) + chop * x.yz;
+    vec2 tz = vec2(0., 1.) + chop * z.yz;
+    float jacobian = tx.x * tz.y - tx.y * tz.x;
+    vec2 slope = (vec2(tz.y, tx.x) * vec2(x.x, z.x) - vec2(tx.y, tz.x) * vec2(z.x, x.x)) /
+                 max(.23, jacobian);
+    // Publish all horizontal vectors in east/south coordinates, including
+    // the oblique patch. Height, compression and memory are scalars.
+    if (p.z == 3) {
+        v.yz = (v.yz * swellGrid) / swellRate;
+        slope = (slope * swellGrid) / swellRate;
+    }
+    imageStore(sea, p, vec4(v.x, chop * v.yz, v.w));
+    imageStore(sea, p + ivec3(0, 0, waveBandsCount), vec4(slope, 1. - jacobian, v.w));
+}

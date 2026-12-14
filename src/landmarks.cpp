@@ -1,5 +1,8 @@
 #include "landmarks.hpp"
-#include "world.hpp"
+#include "lands_end.hpp"
+#include "alamo.hpp"
+#include "ferry_plaza.hpp"
+#include "mesh_builder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,8 +10,7 @@
 
 namespace frog {
 namespace {
-constexpr double pi = 180 * rad;
-constexpr Vec3 up{0, 1, 0};
+using namespace architecture;
 constexpr Geo pyramid{37.7951663, -122.4027858, 5.3}, salesforce{37.7897756, -122.3969271, 5.0},
     coit{37.8023742, -122.4058338, 91}, ferry{37.7954426, -122.3936041, 3.3},
     sutro{37.7552413, -122.4528527, 255};
@@ -18,134 +20,6 @@ constexpr Geo southGate{37.8140137, -122.477891}, northGate{37.8255024, -122.479
     westBay{37.7907535, -122.3858232}, eastBay{37.805622, -122.3698996}, centerPier{37.79819, -122.3778603},
     eastTower{37.8152654, -122.3585055};
 
-enum Finish : uint32_t { matte, glass, steel, asphalt, facade, lamp, beacon, office = 8, litOffice };
-struct Paint {
-    uint32_t rgb;
-    Finish finish = matte;
-};
-constexpr Paint vermilion{0xc7432c, steel}, rust{0x952e21, steel}, scarlet{0xe35a39, steel},
-    zinc{0xb7bfc1, steel}, iron{0x6f7c86, steel}, whiteSteel{0xe0e1da, steel}, pier{0xa59b8b},
-    pierEdge{0xcac0ad}, road{0x565659, asphalt}, lampLight{0xffdaa4, lamp}, redLight{0xff2713, beacon};
-
-Vec3 cross(Vec3 a, Vec3 b) {
-    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-Vec3 ring(double angle, double r = 1) {
-    return {r * std::cos(angle), 0, -r * std::sin(angle)};
-}
-
-// Build in a feature's local frame and transform to chart coordinates once, at emission.
-// The local +z axis runs along the length of a crossing. The upper rim of every loft
-// winds counterclockwise looking down, so all solids also work with back-face culling.
-struct Builder {
-    std::vector<Landmark> meshes;
-    std::string_view name;
-    Vec3 origin{}, xAxis{1, 0, 0}, zAxis{0, 0, 1};
-
-    void orient(Vec3 p, Vec3 along) {
-        origin = p;
-        zAxis = unit({along.x, 0, along.z});
-        xAxis = {zAxis.z, 0, -zAxis.x};
-    }
-    void start() { meshes.emplace_back().name = name; }
-    void building(Geo at, double angle = 0) {
-        orient(bayChart(at), {-std::sin(angle * rad), 0, std::cos(angle * rad)});
-        start();
-    }
-    Vec3 rotate(Vec3 a) const { return xAxis * a.x + up * a.y + zAxis * a.z; }
-    void vertex(Vec3 p, Vec3 n, double u, double v, Paint paint) {
-        p = origin + rotate(p);
-        n = rotate(n);
-        meshes.back().vertices.push_back({float(p.x), float(p.y), float(p.z), float(n.x), float(n.y),
-                                          float(n.z), float(u), float(v), paint.rgb, paint.finish});
-    }
-    void triangle(Vec3 a, Vec3 b, Vec3 c, Paint paint) {
-        auto n = unit(cross(b - a, c - a));
-        auto& mesh = meshes.back();
-        uint32_t k = uint32_t(mesh.vertices.size());
-        vertex(a, n, 0, 0, paint);
-        vertex(b, n, length(b - a), 0, paint);
-        vertex(c, n, .5 * length(b - a), length(c - a), paint);
-        mesh.indices.insert(mesh.indices.end(), {k, k + 1, k + 2});
-    }
-    void quad(Vec3 a, Vec3 b, Vec3 c, Vec3 d, Paint paint) {
-        const Vec3 n = unit(cross(b - a, d - a));
-        const double w = length(b - a), h = length(d - a);
-        auto& mesh = meshes.back();
-        auto base = uint32_t(mesh.vertices.size());
-        // Architectural panes carry unit UVs. The integer part of U selects
-        // a reproducible room from the pane's local bottom corner.
-        bool pane = paint.finish == office || paint.finish == litOffice;
-        double u = pane ? double(uint32_t(std::abs(a.x * 67.35 + a.y * 435.57 + a.z * 13.73)) % 4096) : 0.;
-        double right = u + (pane ? 1. : w), top = pane ? 1. : h;
-        vertex(a, n, u, 0, paint);
-        vertex(b, n, right, 0, paint);
-        vertex(c, n, right, top, paint);
-        vertex(d, n, u, top, paint);
-        mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
-    }
-    // Rectangle centred at p with half axes u, v.
-    void panel(Vec3 p, Vec3 u, Vec3 v, Paint paint) {
-        quad(p - u - v, p + u - v, p + u + v, p - u + v, paint);
-    }
-    void taper(Vec3 a, Vec3 b, double width, double depth, double topWidth, double topDepth, Paint paint) {
-        Vec3 u{width / 2, 0, 0}, v{0, 0, depth / 2}, s{topWidth / 2, 0, 0}, t{0, 0, topDepth / 2};
-        quad(a - u - v, a - u + v, b - s + t, b - s - t, paint);
-        quad(a - u + v, a + u + v, b + s + t, b - s + t, paint);
-        quad(a + u + v, a + u - v, b + s - t, b + s + t, paint);
-        quad(a + u - v, a - u - v, b - s - t, b + s - t, paint);
-        panel(b, t, s, paint);
-        panel(a, u, v, paint);
-    }
-    void box(Vec3 p, double w, double h, double d, Paint paint) {
-        if (paint.finish == lamp || paint.finish == beacon)
-            meshes.back().lights.push_back({origin + rotate(p), paint.finish == beacon});
-        taper(p - up * (h / 2), p + up * (h / 2), w, d, w, d, paint);
-    }
-    // A square-ended beam. Width runs horizontally across its axis, height normal to that.
-    void beam(Vec3 a, Vec3 b, double width, double height, Paint paint) {
-        const Vec3 axis = unit(b - a);
-        const Vec3 right = std::abs(axis.y) > .99999 ? Vec3{1, 0, 0} : unit(cross(up, axis));
-        const Vec3 u = right * (width * .5), v = unit(cross(axis, right)) * (height * .5);
-        quad(a - u - v, a + u - v, b + u - v, b - u - v, paint);
-        quad(a + u - v, a + u + v, b + u + v, b + u - v, paint);
-        quad(a + u + v, a - u + v, b - u + v, b + u + v, paint);
-        quad(a - u + v, a - u - v, b - u - v, b - u + v, paint);
-        panel(a, v, u, paint);
-        panel(b, u, v, paint);
-    }
-    // Ring strip, including a shared pair at the seam. Used for cables, columns and dials.
-    void tube(Vec3 a, Vec3 b, double radius, Paint paint, int sides = 8, bool caps = false) {
-        auto& mesh = meshes.back();
-        auto base = uint32_t(mesh.vertices.size());
-        Vec3 axis = unit(b - a), u = unit(cross(std::abs(axis.y) > .99 ? Vec3{1, 0, 0} : up, axis)),
-             v = cross(axis, u);
-        const double dist = length(b - a);
-        for (int i = 0; i <= sides; ++i) {
-            double angle = 2 * pi * i / sides;
-            Vec3 n = u * std::cos(angle) + v * std::sin(angle);
-            vertex(a + n * radius, n, angle * radius, 0, paint);
-            vertex(b + n * radius, n, angle * radius, dist, paint);
-            if (i == 0)
-                continue;
-            uint32_t j = base + 2 * (i - 1);
-            mesh.indices.insert(mesh.indices.end(), {j, j + 2, j + 3, j, j + 3, j + 1});
-        }
-        if (!caps)
-            return;
-        for (int end = 0; end < 2; end++) {
-            auto k = uint32_t(mesh.vertices.size());
-            for (int i = 0; i < sides; ++i) {
-                double angle = (end ? 2 : -2) * pi * i / sides;
-                auto offset = (u * std::cos(angle) + v * std::sin(angle)) * radius;
-                vertex((end ? b : a) + offset, end ? axis : axis * (-1), radius * std::cos(angle),
-                       radius * std::sin(angle), paint);
-                if (i >= 2)
-                    mesh.indices.insert(mesh.indices.end(), {k, k + i - 1, k + i});
-            }
-        }
-    }
-};
 // A deck sample carries its horizontal normal so curved approaches share their
 // vertices across station boundaries. Paint stripes sit on this same graded surface.
 struct Section {
@@ -256,6 +130,14 @@ void suspension(Builder& b, double first, double last, int count, double h0, dou
             if (i > 0 && from.y > a.middle.y + .5) {
                 b.tube(from - axis * .35, from + axis * .35, r + .13, gate ? rust : iron);
                 b.tube(a.point(s * x, -.86), from, .135, paint, 5);
+                // The north-facing suspenders carry the LED installation.
+                // Keep a whole string as one emitter, including in the mirror.
+                if (!gate && s == 1) {
+                    auto foot = a.point(x + .16, 1.65);
+                    float height = float(from.y - foot.y - .65);
+                    if (height > .5f)
+                        b.meshes.back().lights.push_back({b.origin + b.rotate(foot), false, false, height});
+                }
                 if (!gate || i % 2 == 0)
                     b.box(from + up * (r + .2), .45, .38, .45, lampLight);
             }
@@ -779,65 +661,8 @@ void coitTower(Builder& b) {
 void ferryBuilding(Builder& b) {
     // Local origin is the clock centre, 17.5 metres landward of the hall's centre.
     b.building(ferry, 53.75);
-    constexpr Paint masonry{0xd3c0a6}, trim{0xf5e3ca}, slate{0x514e47, steel};
-    b.box({0, 5.7, -17.5}, 202.4, 18.4, 46, masonry);
-    b.box({0, 11.94, -17.5}, 202.9, .68, 46.7, trim);
-    b.box({0, 15, -17.5}, 203.4, .72, 47, trim);
-    b.taper({0, 15.2, -17.5}, {0, 18.75, -17.5}, 202.3, 46, 196, 5.9, {0xac664f});
-    b.box({0, 19.07, -17.5}, 196, .8, 6.2, {0x788a8c, glass});
-    for (int i = -19; i <= 19; ++i)
-        b.box({i * 5., 19.52, -17.5}, .16, .18, 6.4, zinc);
-    for (int side : {-1, 1}) {
-        auto front = Vec3{0, 0, double(side)}, right = cross(up, front);
-        auto base = Vec3{0, 0, -17.5} + front * 23.23;
-        for (int i = -14; i <= 14; ++i) {
-            if (side > 0 && i == 0)
-                continue;
-            auto middle = base + right * (6.85 * i);
-            arch(b, middle + up * .32, right, 2.45, 10.9, trim, true);
-            b.beam(middle + up * 5 - right * 2.44, middle + up * 5 + right * 2.44, .3, .27, trim);
-            b.beam(middle + up * .3, middle + up * 11, .26, .24, trim);
-            for (int j = -1; j <= 1; ++j)
-                b.panel(middle + right * (1.65 * j) + up * 13.56, right * .59, up * .78, {0x466274, glass});
-        }
-    }
-    for (int s : {-1, 1}) {
-        auto right = Vec3{0, 0, -double(s)};
-        for (int j = -2; j <= 2; ++j) {
-            auto p = Vec3{s * 101.48, .42, -17.5} + right * (j * 7.85);
-            arch(b, p, right, 2.72, 10.6, trim, true);
-            b.beam(p + up * 5.65 - right * 2.7, p + up * 5.65 + right * 2.7, .34, .25, trim);
-            b.beam(p, p + up * 10.55, .28, .23, trim);
-            b.panel(p + up * 13.2, right * 2.1, up * .78, {0x466274, glass});
-        }
-    }
-    b.box({0, 21, 0}, 12, 43.5, 11.6, masonry);
-    for (int h : {17, 26, 35, 43, 50, 55})
-        b.box({0, double(h), 0}, 12.9, .96, 12.9, trim);
-    b.box({0, 46.5, 0}, 10.6, 7.2, 10.6, masonry);
-    b.box({0, 52.5, 0}, 8.7, 5.5, 8.7, masonry);
-    for (int j = 0; j < 4; ++j) {
-        auto front = ring(j * pi / 2), right = cross(up, front);
-        for (int i = -1; i <= 1; ++i) {
-            arch(b, front * 6.25 + right * (i * 2.6) + up * 27, right, .98, 6.85, trim, true);
-            arch(b, front * 5.54 + right * (i * 2.6) + up * 43.3, right, .97, 6.3, trim, true);
-        }
-        // Four legible 22-foot dials. A fixed reading keeps the mesh immutable.
-        auto dial = front * 6.4 + up * 39;
-        b.tube(dial - front * .66, dial, 3.57, slate, 32, true);
-        b.tube(dial, dial + front * .14, 3.31, {0xf8eacc, lamp}, 32, true);
-        dial = dial + front * .19;
-        for (int i = 0; i < 12; ++i) {
-            auto d = right * std::sin(i * pi / 6) + up * std::cos(i * pi / 6);
-            b.beam(dial + d * 2.47, dial + d * 3.1, .19, .19, slate);
-        }
-        b.beam(dial, dial + right * 2.21 + up * 1.35, .19, .2, slate);
-        b.beam(dial, dial - right * 1.44 + up * 1.1, .24, .25, slate);
-    }
-    b.taper({0, 55, 0}, {0, 61, 0}, 7.84, 7.84, 5.75, 5.75, {0xb87d54});
-    b.box({0, 61, 0}, 6.9, .64, 6.9, trim);
-    b.taper({0, 61, 0}, {0, 67.7, 0}, 6.2, 6.2, 1.35, 1.35, slate);
-    b.tube({0, 67.4, 0}, {0, 71.65, 0}, .27, {0xc88b41, steel}, 8, true);
+    ferryTerminal(b);
+    ferryPlaza(b);
 }
 
 void sutroTower(Builder& b) {
@@ -1182,6 +1007,13 @@ constexpr Model catalog[] = {
     {{"181 Fremont", above(fremont, 900)}, fremontTower},
     {{"Salesforce Transit Center", above(transit, 1000)}, transitCenter},
     {{"Alcatraz Island", {37.82665, -122.423, 1800}}, alcatraz},
+    {{"Painted Ladies", {37.77621711, -122.43282949, 145}}, alamo::paintedLadies},
+    {{"Alamo Square Park", {37.77603465, -122.43438495, 175}}, alamo::parkHouse},
+    {{"Cliff House", {37.778431, -122.513972, 275}}, landsEnd::cliffHouse},
+    {{"Camera Obscura", {37.778275, -122.514222, 125}}, landsEnd::cameraObscura},
+    {{"Sutro Baths", {37.780320, -122.513904, 320}}, landsEnd::sutroBaths},
+    {{"Dutch Windmill", {37.770443, -122.509401, 200}}, landsEnd::dutchWindmill},
+    {{"Murphy Windmill", {37.765001, -122.508681, 210}}, landsEnd::murphyWindmill},
 };
 } // namespace
 std::vector<Plant> rooftopGarden() {
@@ -1210,8 +1042,9 @@ std::vector<LandmarkPin> landmarkPins() {
         pins.push_back(model.pin);
     return pins;
 }
-std::vector<Landmark> landmarks() {
+std::vector<Landmark> landmarks(std::span<const uint16_t> bayGround) {
     Builder b;
+    b.bayGround = bayGround;
     for (const auto& model : catalog) {
         b.name = model.pin.name;
         model.build(b);
@@ -1230,9 +1063,10 @@ bool replacesFootprint(float x, float z, float height) {
     auto island = [&](float east, float south, float metres) {
         return std::abs(x - east) < 2 && std::abs(z - south) < 2 && std::abs(height - metres) < 1.f;
     };
-    return island(941, -3698, 26) || island(797, -3844, 6.2f) || island(885, -3739, 6.3f) ||
-           island(918, -3716, 10.9f) || match(pyramid, 12, 238, 275) || match(salesforce, 14, 300, 345) ||
-           match(coit, 7, 54, 70) || match(ferry, 18, 12, 24) || match(sutro, 8, 280, 310) ||
-           match(palace, 8, 42, 53) || match(fremont, 10, 238, 252) || match(transit, 16, 27, 32);
+    return alamo::replaces(x, z, height) || landsEnd::replaces(x, z, height) || island(941, -3698, 26) ||
+           island(797, -3844, 6.2f) || island(885, -3739, 6.3f) || island(918, -3716, 10.9f) ||
+           match(pyramid, 12, 238, 275) || match(salesforce, 14, 300, 345) || match(coit, 7, 54, 70) ||
+           match(ferry, 18, 12, 24) || match(sutro, 8, 280, 310) || match(palace, 8, 42, 53) ||
+           match(fremont, 10, 238, 252) || match(transit, 16, 27, 32);
 }
 } // namespace frog

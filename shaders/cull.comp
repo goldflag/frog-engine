@@ -1,11 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "district.glsl"
-#include "pages.glsl"
+#include "terrain_height.glsl"
 layout(local_size_x = 64) in;
 #include "visible.glsl"
-layout(set = 0, binding = 1) uniform sampler2D alpsHeight;
-layout(set = 0, binding = 4) uniform sampler2D swissHeight;
 struct Group {
     vec4 sphere;
     uvec4 range;
@@ -23,92 +20,217 @@ bool visible(vec3 rel, float r) {
 }
 bool caster(vec3 p, float r) {
     vec2 delta = abs(lightOffset(p));
-    return frame.shadow.w > 0. && max(delta.x, delta.y) < .5 + frame.shadow.z * r / frame.sun.y;
+    return frame.shadow.w > 0. && max(delta.x, delta.y) < .5 + frame.shadow.z * r / beamDirection().y;
+}
+// Test the whole possible shadow, including one cast from behind the
+// camera onto visible ground. Its centre follows a segment along the
+// beam, ending at the lower limit encoded by shadowDepth(). A side
+// plane excludes the shadow only if BOTH ends lie outside that plane.
+bool forestCaster(vec3 p, vec3 rel, float radius) {
+    if (!caster(p, radius))
+        return false;
+    vec3 direction = beamDirection();
+    float reach = (p.y + radius + 64.) / max(.05, direction.y);
+    if (reach > 16000. || frame.globe.x < .12)
+        return true;
+    vec3 base = relativePoint(p - direction * reach);
+    vec3 a = vec3(dot(rel, frame.rightTan.xyz), dot(rel, frame.upTan.xyz), dot(rel, frame.forwardTime.xyz));
+    vec3 b = vec3(dot(base, frame.rightTan.xyz), dot(base, frame.upTan.xyz), dot(base, frame.forwardTime.xyz));
+    // Include canopy lean, the filtered shadow footprint and the sag
+    // of the curved chart between the endpoints of the segment.
+    float guard = radius + 12. + reach * reach * (.00000025 / frame.globe.x);
+    vec2 fov = vec2(frame.rightTan.w, frame.upTan.w);
+    vec4 outsideA = vec4(a.xy, -a.xy) - a.z * fov.xyxy;
+    vec4 outsideB = vec4(b.xy, -b.xy) - b.z * fov.xyxy;
+    vec2 margin = guard * sqrt(1. + fov * fov);
+    return max(a.z, b.z) + guard >= frame.viewport.w &&
+           all(lessThanEqual(min(outsideA, outsideB), margin.xyxy));
 }
 void mark(uint bin, uint item) {
     atomicOr(bits[batches[bin].mask + (item >> 5)], 1u << (item & 31u));
 }
+float baseHeight(vec2 p,float dist);
 void structure(uint idx, bool mainPass, bool shadowPass) {
-    Building b = buildings[idx];
+    bool paged=frame.site.w==4.;
+    Building b = buildings[idx+(paged?atlas.offsets.x:0u)];
     vec3 p = b.center.xyz;
     p.y = (p.y + b.base) * .5;
     float radius = b.center.w;
+    if(paged){
+        uint slot=buildingPage(idx);
+        float rank=float(b.seed>>16u)*(1./65536.);
+        if(atlas.transform[slot].w<=rank)return;
+        if(slot>=32u){
+            // All parts of a tower share the same owner quadrant and rank.
+            vec2 owner = b.roof.z < 0. ? b.roof.xy : p.xz;
+            uint part=(owner.x>=0.?1u:0u)+(owner.y>=0.?2u:0u);
+            if(tableLane(atlas.detail[slot-32u],part)>rank)return;
+        }
+        p.xz=pagePosition(p.xz,slot);
+        float d=length(p.xz-frame.site.xy);
+        // Reject distant, subpixel blocks before touching the height atlas.
+        if(slot>=32u){
+            float texel=2.*d*frame.upTan.w/frame.viewport.y;
+            if (d>17500. || radius<1.12*texel || b.center.y<.72*texel)return;
+        }
+        // Setbacks can have very different centres from their podium.
+        // Share its elevation and height LOD to keep all floors joined.
+        vec2 anchor = b.roof.z < 0. ? pagePosition(b.roof.xy, slot) : p.xz;
+        float h = baseHeight(anchor, length(anchor - frame.site.xy));
+        bits[selection.heights+selection.treeCount+idx]=floatBitsToUint(h);
+        if(h < -1.) return;
+        p.y+=h;
+        shadowPass=slot<32u && frame.shadow.w>0.;
+    }
     vec3 rel = relativePoint(p);
     float distanceM = length(rel);
     float texel = 2. * max(.1, distanceM - radius) * frame.upTan.w / frame.viewport.y;
+    float clearance = abs(b.roof.z);
     if (mainPass && visible(rel, radius) && distanceM < 30000. + radius && radius > texel * 1.18 &&
         (b.center.y - b.base) > texel * .82) {
         // Exact outlines for large silhouettes and close work. Small houses
         // reduce to oriented boxes before they fall below the pixel budget.
         uint bin = (texel > .85 && radius < texel * 7.5) ? 0u : b.mesh.w;
         mark(bin, idx);
-        if (b.roof.z > 1.7 && texel < min(2.1, b.roof.z * .136))
+        if (clearance > 1.7 && texel < min(2.1, clearance * .136))
             mark(15u, idx);
     }
     if (shadowPass && caster(p, radius)) {
         mark(16u + b.mesh.w, idx);
-        if (b.roof.z > 2.5 && texel < min(2.1, b.roof.z * .136))
+        if (clearance > 2.5 && texel < min(2.1, clearance * .136))
             mark(31u, idx);
     }
 }
-float baseHeight(vec2 p, float dist) {
+float footing(vec2 p, float dist, bool inspectSlope, out vec2 slope) {
+    slope = vec2(0.);
     if (frame.site.w == 1.)
         return bayHeight(p, 0.);
     if (frame.site.w == 2.) {
-        float h = textureLod(alpsHeight, p / frame.world.x + .5, max(0., log2(max(1., dist) / 7800.))).r;
+        float h = textureLod(heights, p / frame.world.x + .5, max(0., log2(max(1., dist) / 7800.))).r;
         float f = swissWeight(p, dist);
         if (f > 0.)
-            h = mix(h, textureLod(swissHeight, p / 24576. + .5, max(0., log2(max(1., dist) / 2400.))).r, f);
+            h = mix(h, textureLod(detailHeight, p / 24576. + .5, max(0., log2(max(1., dist) / 2400.))).r, f);
         return h * 65535.;
     }
-    if (frame.stream.y == 0.)
-        return -100.;
     vec2 angle = (p - frame.site.xy) / vec2(frame.site.z, 6371000.);
+    if(frame.site.w==4.){
+        vec2 chart=chartLocation(angle);
+        if(alpsWeight(chart)>=1.){
+            float h=textureLod(heights,chart/frame.world.x+.5,max(0.,log2(max(1.,dist)/7800.))).r;
+            float w=swissWeight(chart,dist);
+            if(w>0.)h=mix(h,textureLod(detailHeight,chart/24576.+.5,max(0.,log2(max(1.,dist)/2400.))).r,w);
+            return h*65535.;
+        }
+    }
+    if (frame.stream.y == 0.)
+        return frame.site.w==4.?riverbed(angle,dist,textureLod(earthDEM,mapUV(angle),0.).r*65535.):-100.;
     vec2 mt = mercatorOffset(angle);
     float lod = pageLimit(angle, max(frame.viewport.z, dist / 1152.));
     float h = 0., weight = 1.;
-    for (int z = min(13, int(ceil(lod))); z >= 6 && weight > .0001; --z) {
+    for (int z = min(pageMaxZoom, int(ceil(lod))); z >= 6 && weight > .0001; --z) {
         PageSample page;
         if (!lookup(mt, z, lod, page))
             continue;
-        h += weight * page.weight * textureLod(pageHeight, page.uv, 0.).r;
+        float alpha = weight * page.weight;
+        h += alpha * max(0., pageElevation(page, page.uv));
+        if (inspectSlope) {
+            // Recover both partials of the same bilinear patch as the
+            // height. Restrict the gather to this page at the seams.
+            vec2 grid = clamp(page.uv.xy * 256. - .5, 0., 255.);
+            vec2 base = min(floor(grid), vec2(254.));
+            vec2 f = grid - base;
+            vec4 taps = textureGather(pageHeight, vec3((base + 1.) / 256., page.uv.z), 0);
+            vec2 row = mix(taps.wz, taps.xy, f.y);
+            vec2 col = mix(taps.wx, taps.zy, f.x);
+            slope += alpha * vec2(row.y - row.x, col.y - col.x) * (pageHeightScale / page.scale);
+        }
         weight *= 1. - page.weight;
     }
-    if (weight > .06)
+    if (weight > .06 && frame.site.w!=4.)
         return -100.;
-    return (h + weight * textureLod(earthDEM, mapUV(angle), 0.).r) * 65535.;
+    return riverbed(angle,dist,h + (weight>0.?weight*textureLod(earthDEM,mapUV(angle),0.).r*65535.:0.));
+}
+float baseHeight(vec2 p, float dist) {
+    vec2 slope;
+    return footing(p, dist, false, slope);
 }
 void vegetation(uint i, bool mainPass, bool shadowPass, float planted) {
     uvec2 tree = crowns[i];
-    vec2 pos = crownXZ(tree.x);
+    vec2 pos = crownXZ(tree.x,i);
+    if(frame.site.w==4. && i>=atlas.offsets.w && atlas.transform[(i-atlas.offsets.w)/cityTrees].w<float(tree.y>>16u)*(1./65536.))return;
     float scale = crownHeight(tree.y);
     float away = length(pos - frame.site.xy);
     if (away > 6600. && !shadowPass)
         return;
     if (frame.site.w == 1. && max(abs(pos.x), abs(pos.y)) > 10800.)
         return;
-    float h = planted > 0. ? planted : baseHeight(pos, away);
-    if (h < .35)
+    // Wooded polygons can include sheer faces. On steep slopes, thin
+    // the tallest growth first and leave a layer of shorter shrubs.
+    // The same deterministic reduction applies to each shadow caster.
+    bool inferred = frame.site.w == 4. && i >= atlas.offsets.w && !censusPage(i);
+    vec2 grade;
+    float h = planted > 0. ? planted : footing(pos, away, inferred, grade);
+    float growth = 1.;
+    if (inferred && planted <= 0.) {
+        float limit = .95 + .82 * float((tree.y >> 17u) & 255u) / 255.;
+        float steep = length(grade);
+        if (steep > limit)
+            return;
+        growth = 1. - .79 * smoothstep(.43, 1.43, steep);
+        scale *= growth;
+    }
+    if (h < (frame.site.w==4. ? -1.:.35))
         return;
+    // Put nearby trunks on the same triangle as the grass. The rooftop
+    // garden has a surveyed planting height independent of the ground.
+    float reach = min(88., frame.ocean.z * 168.);
+    if (planted <= 0. && away < reach && abs(h - frame.eye.y) < 96.) {
+        vec2 offset = relativePoint(vec3(pos.x, h, pos.y)).xz / (1. + h * frame.world.y);
+        vec2 slope;
+        h = mix(rootHeight(offset, slope), h, smoothstep(.74 * reach, reach, away));
+    }
+    uint placement = inferred ? slopePlacement(h, growth) : floatBitsToUint(h);
     vec3 p = vec3(pos.x, h + .5 * scale, pos.y);
     vec3 rel = relativePoint(p);
     float distanceM = length(rel);
     // A stable rank thins the canopy gradually as the crown shrinks. The
     // satellite photo retains the forest beyond the last resolvable tree.
-    float rank = float(tree.y >> 16) * (1. / 65536.);
+    float rank = crownRank(tree.y);
     float cutoff = scale * frame.viewport.y / ((3.2 + 5.6 * rank) * frame.upTan.w);
     uint treeID = i - selection.firstTree;
-    if (mainPass && distanceM < min(4500. + 2000. * rank, cutoff) && visible(rel, scale)) {
-        uint bin = distanceM < 190. + 100. * rank ? 14u : (distanceM < 820. + 270. * rank ? 13u : 12u);
-        bits[selection.heights + treeID] = floatBitsToUint(h);
+    bool shrub = understorey(i, tree.y);
+    float stand = inferred ? tropicalStand(tree.y, pos.y) : 0.;
+    float bound = scale * (shrub ? 1.82 + .64 * stand : 1. + 1.37 * stand);
+    cutoff *= 1. + .52 * stand * (1. - smoothstep(5., 16., scale));
+    if (mainPass && distanceM < min(4500. + 2000. * rank, cutoff) && visible(rel, bound)) {
+        uint bin = distanceM < (shrub ? sprayRange(rank) : crownRange(rank, scale)) ? 13u : 12u;
+        if (!shrub && distanceM < meshRange(i, tree.y, rank, scale))
+            bin = 14u;
+        bits[selection.heights + treeID] = placement;
         mark(bin, treeID);
     }
-    if (shadowPass && caster(p, scale * .65)) {
-        bits[selection.heights + treeID] = floatBitsToUint(h);
+    if (shadowPass && forestCaster(p, rel, bound)) {
+        bits[selection.heights + treeID] = placement;
         mark(28u, treeID);
     }
 }
 void main() {
+    if(selection.firstGroup==0xfffffffeu){
+        uint slot=gl_WorkGroupID.y,id=gl_GlobalInvocationID.x;
+        if(id<atlas.counts[32u+slot].z)structure(distantStart+slot*distantLimit+id,true,false);
+        return;
+    }
+    if(selection.firstGroup==0xffffffffu){
+        uint slot=gl_WorkGroupID.y;
+        uvec2 count=atlas.counts[slot].zw;
+        uint b=(count.x+63u)/64u;
+        uint id=gl_WorkGroupID.x*64u+gl_LocalInvocationID.x;
+        if(gl_WorkGroupID.x<b){
+            if(id<count.x)structure(slot*cityBuildings+id,true,frame.shadow.w>0.);
+        }else if(id-b*64u<count.y && frame.surfaceOrigin.w>=0. && frame.eye.y<11200.)
+            vegetation(atlas.offsets.w+slot*cityTrees+id-b*64u,true,frame.shadow.w>0.,0.);
+        return;
+    }
     Group g = groups[selection.firstGroup + gl_WorkGroupID.x];
     bool forest = g.range.z != 0;
     vec3 p = g.sphere.xyz;

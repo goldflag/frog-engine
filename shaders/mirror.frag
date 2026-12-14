@@ -11,7 +11,16 @@ layout(location = 0) out vec4 reflected;
 layout(set = 0, binding = 14) uniform texture2D shorePhoto;
 void main() {
     bool coast = style.z == 20u;
-    if (origin.y < (coast ? .75 : 0.))
+    if(style.z==0x42414e4bu){
+        float bank=origin.y-atlas.reflection.x;
+        if(bank<.034)discard;
+        vec3 woodland=mix(vec3(.106,.089,.067),vec3(.052,.084,.041),smoothstep(.1,1.4,bank));
+        vec3 sky=surfaceSky(origin.y,relativePoint(origin).xz);
+        vec3 direct=beamLight(origin.y*.001)*(.48*max(0.,beamDirection().y)*sunTransmission(relativePoint(origin)));
+        reflected=vec4(woodland*(sky+direct),1.);
+        return;
+    }
+    if (origin.y < (coast ? .75 : atlas.reflection.x))
         discard;
     // Coarse shoreline triangles straddle narrow channels and piers.
     // Clip them using the actual local elevation before reflecting land.
@@ -30,11 +39,12 @@ void main() {
         paint *= .59;
     if (style.z == 1u || style.z == 8u)
         paint = vec3(.08, .12, .16);
-    float direct = coast ? .63 * max(.0, frame.sun.y) : max(0., dot(normal, frame.sun.xyz));
-    vec3 color = paint * (skylight() + sunlight(0.) * direct);
-    if (style.z == 5u || style.z == 6u)
-        color += paint * .78;
+    float direct = coast ? .63 * max(.0, beamDirection().y) : max(0., dot(normal, beamDirection()));
+    vec3 color = paint * (surfaceSky(origin.y,relativePoint(origin).xz) + beamLight(0.) * (direct * sunTransmission(relativePoint(origin))));
     float night = 1. - smoothstep(-.08, .085, frame.sun.y);
+    if (style.z == 5u || style.z == 6u)
+        color += (style.z == 6u ? vec3(1.7,.016,.008) : paint*1.8) *
+                 (.07 + night + .55 * max(weatherRain(),snowfall()));
     if (night > 0. && !coast) {
         if (style.z == 10u || style.z == 4u) {
             vec2 grid = uv.xy / vec2(2.1, 3.73);
@@ -44,11 +54,12 @@ void main() {
         }
         if (style.z == 9u)
             color += night * paint;
-        color += night * floodLight(origin, normal, paint, style.z);
+        color += night * (floodLight(origin,normal,paint,style.z) +
+                          landmarkLight(origin,normal,paint,style.z,style.y,uv));
     }
     float dist = length(origin.xz - frame.site.xy);
     // Long reflected rays pass through a second near-surface air column.
     float mist = 1. - exp(-dist * (coast ? .00034 : .00012));
-    vec3 horizon = skylight() * vec3(2.5, 1.9, 1.36);
+    vec3 horizon = surfaceSky(origin.y,relativePoint(origin).xz) * vec3(2.5, 1.9, 1.36);
     reflected = vec4(mix(color, horizon, mist) * alpha, alpha);
 }

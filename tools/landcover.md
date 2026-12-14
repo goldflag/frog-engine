@@ -4,9 +4,9 @@ The three charts measure 24,576 m on a side. Each uses the local east and south 
 
 | Chart | Centre in degrees | Crown records | Occupied 192 m groups |
 |---|---|---:|---:|
-| bay | 37.793, −122.433 | 142,139 | 5,823 |
-| swiss | 46.55, 8 | 263,132 | 4,209 |
-| fuji | 35.361, 138.727 | 2,667,866 | 14,832 |
+| bay | 37.793, −122.433 | 189,935 | 5,827 |
+| swiss | 46.55, 8 | 355,649 | 4,209 |
+| fuji | 35.361, 138.727 | 3,368,188 | 14,833 |
 
 ```sh
 for region in bay swiss fuji; do
@@ -26,9 +26,13 @@ The optional `--cache PATH` accepts an existing flight-sim data directory. It re
 
 ## Representation
 
-- `data/<chart>.trees.bin` contains little-endian pairs of 32-bit words. The first word gives east and south coordinates in 16 bits each, with steps of 0.375 m from the northwest edge. The second stores height in quarter metres in bits 0–7, a conifer hint in bit 8 and deterministic variation above. The GPU selects detail from three crown meshes using distance and apparent size. The [tree atlas](foliage.md) supplies colour and cutout coverage.
-- Extraction uses local maxima in canopy height. A reproducible tie break and subcell offsets prevent regular rows. Land cover suppresses ice, water, cropland and bare rock. Bay roads exclude nearby tree centres. Heights and species are estimates. Some apparent crowns can be roofs or noise. The Salesforce Transit Center garden adds 243 more plants at runtime.
+- `data/<chart>.trees.bin` contains little-endian pairs of 32-bit words. The first word gives east and south coordinates in 16 bits each, with steps of 0.375 m from the northwest edge. The second stores height in quarter metres in bits 0–7, a conifer hint in bit 8 and deterministic variation above. Bits 13–15 estimate crown spread from neighbouring canopy. The GPU selects detail from three crown meshes using distance and apparent size. The [tree atlas](foliage.md) supplies colour and cutout coverage.
+- Extraction uses local maxima in canopy height. A second pass in dense woods recovers smaller peaks in the gaps between dominant trees. Separate random samples break height ties and select conifers, so the rank of a peak no longer biases the local mix. A reproducible tie break and subcell offsets prevent regular rows. Land cover suppresses ice, water, cropland and bare rock. Bay roads exclude nearby tree centres. Heights and species are estimates. Some apparent crowns can be roofs or noise. The Salesforce Transit Center garden adds 243 more plants at runtime.
 - `data/bay.roads.png` stores distance inside the roadway, offset by 12.8 m, and half-width, both in 0.1 m steps. It uses 135,351 mapped segments, excluding tunnels, bridges and negative layers. Width follows road class. Night illumination follows alternating kerbs at 32 or 41 m intervals, yielding 75,900 estimated sites in `data/bay.lights.png`. Actual fixture locations, intersection design, lane counts and signals can differ.
+
+## Regional interpretation
+
+The [growth profiles](../shaders/branches.glsl) approximate regional species through branch structure, crown spread, bark and leaf shape. The Bay prior draws on the [1993 Golden Gate Park inventory](https://sfrecpark.org/DocumentCenter/View/11716/D-Park-Landscape#page=13) and the [Presidio forest](https://presidio.gov/about/sustainability/creating-a-sustainable-forest). Mature stands mix spreading Monterey cypress, taller Monterey pine and pale, pendulous blue gum. The Swiss spires are narrower than the rounded Japanese conifers suggested by [hemlock and hinoki near Fuji](https://www.japan.travel/national-parks/parks/fuji-hakone-izu/see-and-do/hike-in-the-sea-of-trees/). The estimates describe a whole stand. The species and age of an individual tree are unknown.
 
 ## Sources
 

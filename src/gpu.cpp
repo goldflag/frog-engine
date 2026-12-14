@@ -1,4 +1,5 @@
 #include "gpu_internal.hpp"
+#include <string_view>
 
 namespace frog {
 namespace {
@@ -40,7 +41,7 @@ std::vector<uint16_t> loadHeights(const fs::path& data, const std::string& id) {
     return values;
 }
 
-void Gpu::Impl::init(SDL_Window* window, bool validation) {
+void Gpu::Impl::init(SDL_Window* window, bool validation, unsigned msaa) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Frog Engine";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -117,7 +118,7 @@ void Gpu::Impl::init(SDL_Window* window, bool validation) {
         if (!dynamic.dynamicRendering || !demote.shaderDemoteToHelperInvocation ||
             prop.limits.maxComputeWorkGroupInvocations < 256 ||
             prop.limits.maxComputeWorkGroupSize[0] < 256 ||
-            prop.limits.maxPerStageDescriptorStorageBuffers < 5)
+            prop.limits.maxPerStageDescriptorStorageBuffers < 6)
             continue;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
         std::vector<VkQueueFamilyProperties> families(n);
@@ -163,6 +164,23 @@ void Gpu::Impl::init(SDL_Window* window, bool validation) {
                 driver.driverName, VK_API_VERSION_MAJOR(properties.apiVersion),
                 VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion),
                 timestampBits);
+    // KosmicKrisp 1.4.363 on M5 Pro advertises MSAA, but a multisample
+    // scene can reset the GPU at resolve. Keep the HDR path on this ICD.
+    // Captures replay the frozen pose at the requested sample count.
+    if (msaa > 1 && std::string_view(driver.driverName) == "KosmicKrisp") {
+        std::printf("MSAA unavailable on KosmicKrisp. Using temporal resolve and "
+                    "%u subpixel samples per captured frame.\n", msaa);
+        msaa = 0;
+    }
+    temporal = msaa == 0;
+    auto supported =
+        properties.limits.framebufferColorSampleCounts & properties.limits.framebufferDepthSampleCounts;
+    for (auto count : {VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT})
+        if (unsigned(count) <= msaa && (supported & count)) {
+            samples = count;
+            break;
+        }
+    std::printf("Raster samples: %u%s\n", unsigned(samples), temporal ? " plus temporal resolve" : "");
     float priority = 1.f;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family;
@@ -221,7 +239,7 @@ void Gpu::Impl::init(SDL_Window* window, bool validation) {
         if (timestampBits) {
             VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             query.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            query.queryCount = 2;
+            query.queryCount = profile ? unsigned(End)+1 : 2;
             VK_TRY(vkCreateQueryPool(device, &query, nullptr, &s.query));
         }
     }
@@ -297,13 +315,19 @@ void Gpu::Impl::makeTargets(Size size) {
     for (auto& s : slots) {
         constexpr auto transient = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
         constexpr auto sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
+        weatherTargets(s);
         s.depth = image(extentPx.width, extentPx.height, depthFormat,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (temporal ? sampled : transient), 1, 1,
                         samples);
         if (temporal) {
             auto flags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sampled;
-            s.scene = image(extentPx.width, extentPx.height, colorFormat, flags);
+            s.scene = image(extentPx.width, extentPx.height, historyFormat, flags);
             s.history = image(extentPx.width, extentPx.height, historyFormat, flags);
+            auto lens = reduce4(extentPx.width, extentPx.height);
+            auto halo = reduce4(lens.width, lens.height);
+            s.lens = image(lens.width, lens.height, historyFormat, flags);
+            s.halo = image(halo.width, halo.height, historyFormat, flags);
+            s.meter = image(1, 1, historyFormat, flags);
         }
         if (samples != VK_SAMPLE_COUNT_1_BIT)
             s.multisample = image(extentPx.width, extentPx.height, colorFormat,
@@ -312,6 +336,7 @@ void Gpu::Impl::makeTargets(Size size) {
             s.offscreen = image(size.width, size.height, colorFormat,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     }
+    bindCloudHistory();
     if (temporal)
         bindTemporal();
     if (previousFormat != colorFormat || !pipelines[0])
@@ -320,8 +345,13 @@ void Gpu::Impl::makeTargets(Size size) {
 }
 void Gpu::Impl::freeTargets() {
     for (auto& s : slots) {
+        destroy(s.clouds);
+        destroy(s.weatherLight);
         destroy(s.scene);
         destroy(s.history);
+        destroy(s.lens);
+        destroy(s.halo);
+        destroy(s.meter);
         destroy(s.multisample);
         destroy(s.depth);
         destroy(s.offscreen);
@@ -343,6 +373,8 @@ Gpu::Impl::~Impl() {
         freeTargets();
         for (auto pipeline : pipelines)
             vkDestroyPipeline(device, pipeline, nullptr);
+        vkDestroyPipelineLayout(device, airLayout, nullptr);
+        vkDestroyDescriptorSetLayout(device, airSetLayout, nullptr);
         vkDestroyPipelineLayout(device, postLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, postSetLayout, nullptr);
         vkDestroySampler(device, linear, nullptr);
@@ -352,6 +384,7 @@ Gpu::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device, layout, nullptr);
         for (auto& s : slots) {
             destroy(s.shadow);
+            vkDestroyImageView(device, s.mirrorTarget, nullptr);
             destroy(s.reflection);
             destroy(s.mirrorDepth);
             destroy(s.output);
@@ -360,18 +393,34 @@ Gpu::Impl::~Impl() {
             destroy(s.vehicles);
             destroy(s.patch);
             destroy(s.uniforms);
+            destroy(s.lightning);
             destroy(s.overlay);
             destroy(s.pages);
             destroy(s.staging);
+            destroy(s.deckInstances);
+            destroy(s.quayInstances);
+            destroy(s.nightInstances);
+            destroy(s.bankInstances);
+            destroy(s.pedestrianInstances);
+            destroy(s.facadeInstances);
+            destroy(s.streetLighting);
+            destroy(s.spectrum);
+            destroy(s.sea);
+            destroy(s.cityStaging);
+            destroy(s.cityMap);
             vkDestroySemaphore(device, s.acquired, nullptr);
             vkDestroyFence(device, s.fence, nullptr);
             vkDestroyQueryPool(device, s.query, nullptr);
         }
         destroy(index);
         destroy(atlasIndex);
+        destroy(citySurface);
+        destroy(signTable);
         for (auto& src : sources)
             destroy(src);
         destroy(lampVertices);
+        destroy(sightLamps);
+        destroy(sightVertices);destroy(sightIndices);
         destroy(monumentVertices);
         destroy(monumentIndices);
         for (auto& t : textures)
@@ -392,23 +441,16 @@ Gpu::Impl::~Impl() {
         vkDestroyInstance(instance, nullptr);
 }
 Gpu::Gpu(SDL_Window* window, Size size, Terrain terrain, const fs::path& data, const fs::path& shaders,
-         bool vsync, bool validation, unsigned msaa, bool traffic, bool trees, bool pick)
+         bool vsync, bool validation, unsigned msaa, bool traffic, bool trees, bool pick,CityStream* cities)
     : p(std::make_unique<Impl>()) {
     if ((window || pick) && !terrain.bay.empty())
         p->picker = std::make_unique<CityPicker>();
     p->vsync = vsync;
-    p->temporal = msaa == 0;
     p->moving = traffic;
+    p->cities=cities;
     p->forests = trees && (fs::exists(data / "foliage.rgba.bin") || fs::exists(data / "foliage.bc7.bin"));
-    p->init(window, validation);
-    auto supported =
-        p->properties.limits.framebufferColorSampleCounts & p->properties.limits.framebufferDepthSampleCounts;
-    for (auto count : {VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT})
-        if (unsigned(count) <= msaa && (supported & count)) {
-            p->samples = count;
-            break;
-        }
-    std::printf("Raster samples: %u%s\n", unsigned(p->samples), p->temporal ? " plus temporal resolve" : "");
+    p->profile=SDL_getenv("FROG_GPU_PROFILE")!=nullptr;
+    p->init(window, validation, msaa);
     p->shaderDir = shaders;
     p->setup(terrain, data);
     p->makeTargets(size);
@@ -417,6 +459,9 @@ Gpu::Gpu(SDL_Window* window, Size size, Terrain terrain, const fs::path& data, c
 Gpu::~Gpu() = default;
 const ObjectLayer* Gpu::objectLayer() const {
     return p->picker.get();
+}
+bool Gpu::temporalEnabled() const {
+    return p->temporal;
 }
 void Gpu::restartHistory() {
     p->historyFrames = 0;
@@ -452,21 +497,82 @@ std::vector<double> Gpu::idle() {
         if (t > 0)
             pending.push_back(t);
     }
+    if (p->profile && p->samplesTimed) {
+        const char* labels[]={"waves","uploads","clouds","cull","shadows","mirrors","scene","temporal","lens+present"};
+        static_assert(std::size(labels)==Impl::End);
+        std::printf("GPU means over %llu frames (ms)",static_cast<unsigned long long>(p->samplesTimed));
+        double group=0.;
+        for(unsigned i=0; i<Impl::End; ++i) {
+            std::printf("%s%s",i>0 && p->joined[i-1]?"+":" ",labels[i]);
+            group+=p->times[i];
+            if (!p->joined[i]){
+                std::printf(" %.3f",group/double(p->samplesTimed));
+                group=0.;
+            }
+        }
+        std::printf("\n");
+        p->samplesTimed=0;
+        p->times={};
+        p->joined={};
+    }
     return pending;
 }
 
 double Gpu::Impl::timing(Slot& slot) {
     if (!slot.measured || !slot.query)
         return -1;
-    uint64_t stamps[2]{};
-    VkResult rc = vkGetQueryPoolResults(device, slot.query, 0, 2, sizeof(stamps), stamps, sizeof(uint64_t),
+    uint64_t stamps[End+1]{};
+    const uint32_t last = profile ? unsigned(End) : 1;
+    VkResult rc = vkGetQueryPoolResults(device, slot.query, 0, last+1, sizeof(stamps), stamps, sizeof(uint64_t),
                                         VK_QUERY_RESULT_64_BIT);
     if (rc == VK_NOT_READY)
         return -1;
     check(rc, "Reading GPU timestamps");
     slot.measured = false;
     const uint64_t mask = UINT64_MAX >> (64 - timestampBits);
-    return double((stamps[1] - stamps[0]) & mask) * properties.limits.timestampPeriod * 1e-6;
+    const double scale=properties.limits.timestampPeriod * 1e-6;
+    if (profile) {
+        // Some Metal translation layers timestamp only the end of a
+        // render pass. Join duplicate/missing boundaries with the next
+        // measurable interval; never interpret a missing value as wrap.
+        const uint64_t total=(stamps[last]-stamps[0]) & mask;
+        uint64_t prior=0;
+        for(unsigned i=0; i<End; ++i) {
+            uint64_t tick=(stamps[i+1]-stamps[0]) & mask;
+            if(i+1<End && (tick<=prior || tick>total)) {
+                joined[i]=true;
+                continue;
+            }
+            times[i]+=double(tick-prior)*scale;
+            prior=tick;
+        }
+        ++samplesTimed;
+    }
+    return double((stamps[last] - stamps[0]) & mask) * scale;
+}
+
+// Offscreen warm-up uses the same two fence-protected staging slots. A
+// pending transfer needs no shadow map, geometry or atmospheric pass.
+void Gpu::preload(const TileSet* tiles) {
+    auto& g=*p;
+    ensure(!g.surface,"Cannot preload a presented frame");
+    auto& s=g.slots[g.current];
+    VK_TRY(vkWaitForFences(g.device,1,&s.fence,true,UINT64_MAX));
+    g.readCounters(s);
+    s.measured=false;
+    VK_TRY(vkResetFences(g.device,1,&s.fence));
+    VK_TRY(vkResetCommandBuffer(s.cmd,0));
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_TRY(vkBeginCommandBuffer(s.cmd,&begin));
+    g.stream(s,tiles);
+    g.streamCities(s);
+    VK_TRY(vkEndCommandBuffer(s.cmd));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount=1;
+    submit.pCommandBuffers=&s.cmd;
+    VK_TRY(vkQueueSubmit(g.queue,1,&submit,s.fence));
+    g.current=(g.current+1)%inFlight;
 }
 
 DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span<const HudVertex> hud,
@@ -498,15 +604,37 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
     Image& target = g.surface ? g.presentImages[idx].color : s.offscreen;
     ensure(patches.size() <= maxPatches && hud.size() <= hudCapacity, "Geometry buffer exceeded");
     Frame uniforms = frame;
+    g.locateCities(uniforms);
+    if (g.surfaceData.airfields) {
+        g.runways = g.surfaceData.airfields->view(geographic(frame.camera));
+        auto* target = static_cast<uint8_t*>(s.pages.map) + sizeof(PageTable) + sizeof(LightTable);
+        std::memcpy(target, &g.runways, sizeof(RunwayTable));
+    }
     const bool bay = uniforms.site.w == 1;
-    const auto& area = g.table.region[unsigned(uniforms.site.w)];
+    const auto& area = g.scene(uniforms).region[unsigned(uniforms.site.w)];
+    const bool casters = bay ? g.hasCity : area.trees || area.buildings;
+    const auto& limits = g.properties.limits;
+    bool closeMap = shadowAtlas::supported(limits.maxViewportDimensions[0], limits.maxViewportDimensions[1],
+                                           limits.viewportBoundsRange[0], limits.viewportBoundsRange[1]);
     float datum = 0;
-    if (!bay && area.trees && frame.eye.y <= 5500)
+    if (casters && (!bay || closeMap) && frame.eye.y <= 5500)
         datum = float(g.surfaceData.surface(geographic(frame.camera)));
-    frameShadow(uniforms, bay ? g.hasCity : area.trees != 0, datum);
+    frameShadow(uniforms, casters, datum, closeMap);
+    // Swiss relief has its own direct horizon probes. The streamed
+    // cascades run only where terrain pages and local sky are available.
+    float elevation=uniforms.celestial.z>0 ? uniforms.moon.y : uniforms.sun.y;
+    bool alpine=uniforms.grid.w>0.f && std::max(std::abs(uniforms.eye.x),std::abs(uniforms.eye.z))<49000.f;
+    if (frame.shadow.w > 0 && tiles && uniforms.stream.y > 0.f && !bay && !alpine && elevation > -.01f &&
+        uniforms.eye.y < 26000.f)
+        uniforms.season.w=float(1.-smooth(18000.,26000.,uniforms.eye.y));
     if (g.temporal) {
         reproject(uniforms, g.previous, g.historyFrames++);
         g.previous = frame;
+    }
+    unsigned strokeSegments = 0;
+    if (uniforms.lightning.w > .0001f) {
+        auto* stroke = static_cast<LightningSegment*>(s.lightning.map);
+        strokeSegments = lightningPath(uniforms,{stroke,maxLightningSegments});
     }
     std::memcpy(s.uniforms.map, &uniforms, sizeof(Frame));
     if (!patches.empty())
@@ -520,11 +648,19 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_TRY(vkBeginCommandBuffer(cmd, &begin));
     if (s.query) {
-        vkCmdResetQueryPool(cmd, s.query, 0, 2);
+        vkCmdResetQueryPool(cmd, s.query, 0, g.profile ? unsigned(Impl::End)+1 : 2);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query, 0);
     }
+    g.updateOcean(s, uniforms);
+    g.mark(s, Impl::Waves);
+    // The terrain lighting sweep reads the freshly uploaded heights.
     g.stream(s, tiles);
+    g.streamCities(s);
+    g.mark(s, Impl::Atlas);
+    g.atmosphere(s, uniforms);
+    g.mark(s, Impl::SkyLight);
     g.selectDistrict(s, uniforms);
+    g.mark(s, Impl::Reflections);
     constexpr auto colorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     constexpr auto colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     constexpr auto depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -572,11 +708,44 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
     vkCmdBindVertexBuffers(cmd, 0, 1, &s.patch.buffer, &zero);
     vkCmdBindIndexBuffer(cmd, g.index.buffer, 0, VK_INDEX_TYPE_UINT16);
     vkCmdDrawIndexed(cmd, g.drawIndices, uint32_t(patches.size()), 0, 0, 0);
+    if (uniforms.world.w == 0 && uniforms.surfaceOrigin.w >= 0 && uniforms.eye.y < maxRelief+65) {
+        double floor = (!bay && (area.trees || area.buildings) && frame.eye.y <= 5500)
+                       ? datum : g.surfaceData.surface(geographic(frame.camera));
+        if (uniforms.eye.y - floor < 65 && g.forests) {
+            vkCmdBindPipeline(cmd, graphics, g.pipelines[Grass]);
+            vkCmdDraw(cmd, 12, 3 * 128 * 128, 0, 0);
+        }
+    }
     // The sky triangle is at reversed depth zero. Only integrate the atmosphere
     // where the opaque terrain left the depth buffer clear.
     vkCmdBindPipeline(cmd, graphics, g.pipelines[0]);
     vkCmdDraw(cmd, 3, 1, 0, 0);
+    // Emit windblown mist at compressed wave crests. The two populations
+    // use nearby and distant world-space lattices with a smooth handoff.
+    // Pacific swell breaks even with little local wind. Include the
+    // western part of the coastal chart in the spray work list.
+    bool pacific = uniforms.bay.w > 0 && uniforms.bay.x < -1700.f && uniforms.bay.x > -13000.f &&
+                   std::abs(uniforms.bay.y) < 13000.f;
+    bool gale = uniforms.wind.x * uniforms.wind.x + uniforms.wind.y * uniforms.wind.y > 100.f;
+    if (uniforms.ocean.x > 0.f && uniforms.eye.y < 420.f && uniforms.world.w == 0 && (gale || pacific)) {
+        vkCmdBindPipeline(cmd, graphics, g.pipelines[Spindrift]);
+        vkCmdDraw(cmd, 6, 2*128*128, 0, 0);
+    }
+    g.renderVehicleBlend(s);
     g.renderLamps(s, uniforms, false);
+    if (strokeSegments) {
+        vkCmdBindPipeline(cmd, graphics, g.pipelines[Lightning]);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &s.lightning.buffer, &zero);
+        vkCmdDraw(cmd, 6, strokeSegments, 0, 0);
+    }
+    // Alpha-blended, depth-tested streaks. Populations in the two
+    // overlapping periodic volumes need no CPU particle simulation.
+    if (uniforms.stream.w>0.f && uniforms.eye.y<uniforms.weather.y+450.f &&
+        (uniforms.wind.z>0 || uniforms.advection.z>0)) {
+        vkCmdBindPipeline(cmd,graphics,g.pipelines[Hydrometeors]);
+        if(uniforms.wind.z>0)vkCmdDraw(cmd,6,24576,0,0);
+        if(uniforms.advection.z>0)vkCmdDraw(cmd,6,24576,0,65536);
+    }
     if (g.temporal)
         g.resolve(s, target);
     if (!hud.empty()) {
@@ -589,8 +758,13 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
         VkBufferCopy copy{0, 0, sizeof(Commands)};
         vkCmdCopyBuffer(cmd, s.output.buffer, s.counters.buffer, 1, &copy);
     }
-    if (s.query)
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query, 1);
+    if (s.query) {
+        if(!g.temporal) {
+            g.mark(s,Impl::Scene);
+            g.mark(s,Impl::Temporal);
+        }
+        vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.query,g.profile ? unsigned(Impl::End) : 1);
+    }
 
     const bool shot = (!capture.empty() || raw) && g.canCapture;
     if (shot) {

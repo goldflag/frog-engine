@@ -1,0 +1,34 @@
+#version 450
+#include "sky_radiance.glsl"
+#include "cirrus.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 46) uniform writeonly image2DArray cloudLight;
+#include "sky_cones.glsl"
+
+// Two origins share the atmospheric transport. The eye looks down to a
+// depressed horizon, while sea and glass sample the upper hemisphere at
+// sea level. The latter excludes the solar disk, integrated separately in
+// slope space. The second half-layer at eye height stores transmittance.
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int side = imageSize(cloudLight).x;
+    bool camera = gl_WorkGroupID.z == 1u;
+    float height = camera ? max(.001, .001 * frame.eye.y) : .001;
+    vec2 p = (vec2(px) + .5) / float(side);
+    float azimuth = (p.x - .5) * TAU;
+    float elevation = camera ? mix(skyHorizon(height), .5 * PI, 4. * p.y * p.y) : PI * p.y;
+    vec3 ray = vec3(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation));
+    float r = .001 / frame.world.y;
+    float b = (r + height) * ray.y;
+    float shell = (skyCeiling - height) * (2. * r + skyCeiling + height);
+    float end = sqrt(b * b + shell) - b;
+    vec3 trans, normal;
+    vec3 sky = skyRadiance(ray, r, height, 0., end, trans, normal);
+    if (camera) {
+        imageStore(cloudLight, ivec3(px,3), vec4(sky,1.));
+        imageStore(cloudLight, ivec3(px+ivec2(0,side/2),3), vec4(trans,1.));
+    } else {
+        filterCones(px, side, 2, vec4(cirrus(ray,0.,sky),1.));
+    }
+}

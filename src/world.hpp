@@ -20,13 +20,13 @@ constexpr int resolution = 4096;
 constexpr int planetWidth = 8192, demWidth = 4096;
 constexpr int patchSide = 64;
 constexpr float detailExtent = 24576;
-constexpr int levels = 11;
-constexpr float finestStep = extent / resolution / 8;
+constexpr int levels = 14;
+constexpr float finestStep = extent / resolution / 64;
 constexpr float maxRelief = 9500;
 constexpr int maxPatches = 64 + 48 * (levels - 1);
 constexpr double maxAltitude = 44000000;
 constexpr double descentSeconds = 32, traverseSeconds = 84;
-constexpr int lastView = 9;
+constexpr int lastView = 16;
 
 struct Vec3 {
     double x{}, y{}, z{};
@@ -65,6 +65,13 @@ double elevation(std::span<const uint16_t> heights, double x, double z, double s
 double globalHeight(std::span<const uint16_t> heights, Geo at);
 
 struct HeightLayer {
+    // Cached shoreline estimates follow new elevation pages and their fades.
+    virtual uint64_t revision() const { return 0; }
+    virtual int zoomAt(Geo) const { return 0; }
+    // Encoded daylight colour at the requested point when local imagery
+    // is detailed enough to sample the interior of a mapped water body.
+    using Pixel = std::array<uint8_t, 3>;
+    virtual std::optional<Pixel> waterSample(Geo) const { return std::nullopt; }
     virtual double sample(Geo at, double distance, double base) const = 0;
     virtual ~HeightLayer() = default;
 };
@@ -75,13 +82,20 @@ struct ObjectHit {
 };
 struct ObjectLayer {
     virtual std::optional<ObjectHit> intersect(Vec3 eye, Vec3 direction) const = 0;
+    // A resident river polygon can correct returns from a bridge deck or
+    // roof in the underlying elevation model.
+    virtual double ground(Geo, double height, double) const { return height; }
     virtual ~ObjectLayer() = default;
 };
+class Airfields;
 struct Terrain {
     std::span<const uint16_t> heights{}, detail{}, planet{};
     const HeightLayer* pages{};
     std::span<const uint16_t> bay{};
     const ObjectLayer* objects{};
+    std::span<const uint8_t> coast{};
+    std::span<const uint16_t> survey{};
+    const Airfields* airfields{};
     double surface(Geo at, double distance = 0) const;
 };
 
@@ -97,29 +111,44 @@ struct Camera {
     void constrain(Terrain);
 };
 
-// x and y are normalized viewport coordinates, with +y pointing down.
+// One grabbed point in both flat and tilted maps. Coordinates run from
+// -1 to +1 in each axis, with +y pointing down.
+struct MapAnchor {
+    std::optional<Geo> anchor;
+    double x{}, y{}, aspect{1};
+    void grab(const Camera&, Terrain, double x, double y, double aspect);
+    void move(double x, double y, double aspect);
+    double terrainChange(Terrain, const Camera&);
+    void place(Camera&, double altitude) const;
+
+  private:
+    Geo origin{};
+    double bearing{};
+};
+
 struct Orbit {
     Vec3 focus;
     double yaw, pitch, range, goal;
     std::optional<ObjectHit> object;
-    static std::optional<Orbit> pick(const Camera&, Terrain, double x, double y, double aspect);
+    static std::optional<Orbit> pick(const Camera&, Terrain, double x, double y, double aspect,
+                                     bool includeObjects = true);
     void drag(double dx, double dy);
     void scroll(double amount);
     void apply(Camera&, Terrain, double dt);
+    void rebase(const Camera&, Geo anchor);
+    void applyMap(Camera&, Terrain, MapAnchor&, double dt);
 };
 
-// North-up map interaction. The selected surface point remains under the cursor.
-struct Globe {
+// Vertical map interaction. The selected surface point remains under the cursor.
+struct Globe : MapAnchor {
+    static constexpr double wheelGain = .21;
     double altitude{}, goal{};
-    std::optional<Geo> anchor;
-    double x{}, y{}, aspect{1};
     explicit Globe(const Camera&);
-    void grab(const Camera&, Terrain, double x, double y, double aspect);
     void zoom(const Camera&, Terrain, double x, double y, double aspect, double amount);
-    void move(double x, double y, double aspect);
     void apply(Camera&, Terrain, double dt);
 };
 Camera tour(int preset, double seconds);
+struct SolarTrack;
 Vec3 sunlight(double hour);
 
 struct alignas(16) Float4 {
@@ -139,12 +168,32 @@ struct Frame {
     Float4 site;          // active object chart, as above, plus its numeric ID
     Float4 shadow;        // light-space origin, inverse coverage, enabled
     Float4 sampleInfo{}, lastX{}, lastY{}, lastZ{}; // jitter and previous eye projection
-    Vec3 camera{};                                  // CPU only, at full precision for inter-frame translation
+    Float4 weather{}, wind{}; // cloud coverage/base/depth, fog density, wind east/south, rain, seconds
+    Float4 advection{};       // east/south drift offset in metres, snow intensity, electrical activity
+    Float4 lightning{};       // storm cell X/Z in metres relative to eye, altitude, light pulse
+    Float4 ocean{};           // wave weight, mesh LOD floor, innermost pitch and periodic wave clock
+    Float4 metering{};        // lock, elapsed seconds, frozen sample count, orbital cloud mask bias
+    Float4 cloudHistory{};    // local parcel displacement to the previous eye, history confidence
+    Float4 scud{};            // low fragments: cover, base MSL, depth (m), relative optical thickness
+    std::array<Float4,4> flashCenters{}; // sample positions along the return stroke, in metres
+    Float4 survey{}; // Bay east/south of the northwest corner, inverse span and height scale
+    Float4 celestial{1.f,1.f,0.f,1.f}; // inverse AU, solar flux, lunar illumination, solar visibility
+    Float4 moon{}; // topocentric direction and apparent radius
+    Float4 mirrorView{1.f,1.f,0.f,0.f}; // NDC scale, vertical offset, and upper crop limit
+    Float4 season{172.5f,0.f,23.44f,0.f}; // day of year, explicit calendar, solar declination in degrees, terrain shadow weight
+    Float4 catalogEast{}, catalogUp{}, catalogSouth{}; // eye basis in equatorial J2000 axes
+    Float4 moonPrime{}, moonPole{}; // lunar axes, phase fraction and irradiance
+    Vec3 camera{};            // CPU only, at full precision for inter-frame translation
+
+    // Mirrors beamDirection() in frame.glsl. Shadow bounds and shading
+    // must follow the same source through sunset and moonrise.
+    Float4 beamDirection() const { return celestial.z > 0.f ? moon : sun; }
 };
-static_assert(offsetof(Frame, camera) == 368);
+static_assert(offsetof(Frame, camera) == 720);
+void surfaceResolution(Frame&, bool waves, double seconds);
 void reproject(Frame& current, const Frame& previous, uint32_t number);
 Frame frameOf(const Camera&, uint32_t width, uint32_t height, double time, double hour, float exposure,
-              int debug);
+              int debug, const SolarTrack* track = nullptr);
 struct Patch {
     float x, z, step, level;
 };

@@ -156,7 +156,8 @@ def photo(offline):
     return settle_poles(grid)
 
 
-def elevation(offline):
+def relief_grid(offline):
+    """Return signed heights before the global land and sea filters diverge."""
     mosaic = np.empty((3600, 7200), dtype=np.float32)
     for name, checksum in TILES.items():
         path = fetch(GMT + name + ".earth_relief_03m_p.jp2", checksum, offline)
@@ -166,6 +167,11 @@ def elevation(offline):
         row = 0 if name[0] == "N" else 1800
         col = 1800 * ("W180", "W090", "E000", "E090").index(name[3:])
         mosaic[row : row + 1800, col : col + 1800] = metres
+    return mosaic
+
+
+def elevation(offline):
+    mosaic = relief_grid(offline)
     # Avoid submarine bathymetry pulling nearby coastal terrain below sea level.
     np.maximum(mosaic, 0, out=mosaic)
     scaled = resample(Image.fromarray(mosaic), DETAIL, Image.Resampling.BICUBIC)

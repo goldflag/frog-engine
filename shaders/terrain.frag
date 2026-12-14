@@ -1,9 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "atmosphere.glsl"
+#include "local_light.glsl"
 #include "pages.glsl"
 #include "bay.glsl"
-layout(constant_id = 2) const bool temporalTerrain = false;
+#include "street_lights.glsl"
 
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) flat in float lodLevel;
@@ -18,6 +19,10 @@ layout(location = 0) out vec4 color;
 float heightAt(sampler2D dem, vec2 uv, float lod) {
     return textureLod(dem, uv, lod).r * 65535.0;
 }
+
+#include "planet_water.glsl"
+#include "lakeside.glsl"
+#include "runway_surface.glsl"
 
 float detailWeight(vec2 p) {
     return swissWeight(p, length(p - frame.eye.xz));
@@ -35,47 +40,11 @@ struct Maps {
     float low;
 };
 
-Maps readMaps(sampler2D dem, sampler2D photo, float extent, vec2 dx, vec2 dy, float footprint) {
-    vec2 uv = worldPosition.xz / extent + 0.5;
-    float cell = extent / frame.world.z;
-    float lod = max(0.0, log2(max(footprint / cell, 1e-4)) - 0.35);
-    float stepM = cell * exp2(lod) * 0.65;
-    vec2 offset = vec2(stepM / extent, 0.0);
-    float w = heightAt(dem, uv - offset, lod);
-    float e = heightAt(dem, uv + offset, lod);
-    float n = heightAt(dem, uv - offset.yx, lod);
-    float s = heightAt(dem, uv + offset.yx, lod);
-    Maps data;
-    data.height = heightAt(dem, uv, lod);
-    data.gradient = vec2(e - w, s - n) / (2.0 * stepM);
-    data.convexity = (data.height - (w + e + n + s) * 0.25) / stepM;
-    data.ridge = (data.height - heightAt(dem, uv, lod + 2.45)) / (8.0 * stepM);
-    data.photo = textureGrad(photo, uv, dx / extent, dy / extent).rgb;
-    data.low = dot(textureLod(photo, uv, lod + 2.0).rgb, luma);
-    return data;
-}
-
-Maps sampleTerrain(vec2 dx, vec2 dy, float footprint, float fine) {
-    if (fine <= 0.0)
-        return readMaps(heights, satellite, frame.world.x, dx, dy, footprint);
-    Maps inner = readMaps(detailHeight, detailPhoto, frame.eye.w, dx, dy, footprint);
-    if (fine >= 1.0)
-        return inner;
-    Maps data = readMaps(heights, satellite, frame.world.x, dx, dy, footprint);
-    data.height = mix(data.height, inner.height, fine);
-    data.gradient = mix(data.gradient, inner.gradient, fine);
-    data.convexity = mix(data.convexity, inner.convexity, fine);
-    data.ridge = mix(data.ridge, inner.ridge, fine);
-    data.photo = mix(data.photo, inner.photo, fine);
-    data.low = mix(data.low, inner.low, fine);
-    return data;
-}
-
 // Progressively wider DEM samples give crags and valley walls a soft cast
 // shadow. The first three samples cover nearby Swiss relief if available.
 // The long ray always continues onto the regional map beyond the inner tile.
 float sunlightVisibility(float h, float fine, float footprint) {
-    vec3 sun = frame.sun.xyz;
+    vec3 sun = beamDirection();
     float horizontal = max(length(sun.xz), 1e-3);
     vec2 direction = sun.xz / horizontal;
     float gradient = sun.y / horizontal;
@@ -92,6 +61,9 @@ float sunlightVisibility(float h, float fine, float footprint) {
         }
     }
     for (int i = 0; i < 9; ++i) {
+        // The Alpine bake rejects elevations above 4,700 m.
+        if (h + r * gradient >= 4700. || occlusion >= 1.)
+            break;
         float mip = max(0.0, log2(r / (cell * 8.0)));
         vec2 p = worldPosition.xz + r * direction;
         float top = heightAt(heights, p / frame.world.x + 0.5, mip);
@@ -109,183 +81,162 @@ float sunlightVisibility(float h, float fine, float footprint) {
     return 1.0 - occlusion;
 }
 
-vec3 surfaceRadiance(Maps data, float footprint, float fineWeight, vec3 ray) {
-    float h = data.height;
-    vec2 gradient = data.gradient;
-    vec3 normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
-    vec3 photo = data.photo;
-    // Reduce the photograph's baked contrast while preserving moraine detail.
-    float lum = dot(photo, luma);
-    float low = data.low;
-    float detail = (lum - low) / (0.024 + lum + low);
-    float cliff = 1.0 - smoothstep(0.45, 0.82, normal.y);
-    float lake = (1.0 - smoothstep(0.003, 0.033, length(gradient))) *
-                 smoothstep(0.012, 0.037, photo.b - photo.r) * (1.0 - smoothstep(0.10, 0.24, lum));
-    float snow = smoothstep(0.32, 0.80, lum);
-    float frozen = smoothstep(2700.0, 3650.0, h) * smoothstep(0.59, 0.91, normal.y);
-    snow = max(snow, frozen * smoothstep(0.08, 0.52, lum));
-    vec3 rock = vec3(0.195, 0.174, 0.153);
-    vec3 base = 0.50 * photo + 0.38 * sqrt(photo);
-    base += mix(vec3(0.011, 0.013, 0.006), 0.18 * rock, smoothstep(1700.0, 2500.0, h));
-    base = mix(base, rock, cliff * 0.29);
-    base = mix(base, vec3(0.84, 0.88, 0.91), snow * 0.52);
-    base *= 1.0 + detail * (0.62 - 0.3 * snow);
-    if (frame.world.w == 2.0) {
-        lake = 0.0;
-        snow = frozen;
-        base = mix(vec3(0.095, 0.15, 0.068), rock, max(cliff, smoothstep(1800.0, 2400.0, h)));
-        base = mix(base, vec3(0.82, 0.86, 0.90), snow);
-    }
-
-    if (footprint < 60.0) {
-        // Analytic slopes preserve the direction of the lighting on fine
-        // fractures. Near-vertical faces show their bedding in elevation.
-        const mat2 turn = mat2(0.8, -0.6, 0.6, 0.8);
-        vec2 p = worldPosition.xz;
-        vec2 strata = vec2(dot(p, vec2(0.91, -0.42)), h + dot(p, vec2(0.13, -0.17)));
-        vec3 broad = lattice(turn * p / 24.0) * (1.0 - smoothstep(9.0, 32.0, footprint));
-        vec3 bands = lattice(strata / vec2(55.0, 24.0) + 0.7 * broad.x) * cliff *
-                     (1.0 - smoothstep(15.0, 60.0, footprint));
-        vec3 fine = lattice((p + h * vec2(-0.31, 0.21)) / 7.0) * (1.0 - smoothstep(2.0, 9.0, footprint));
-        vec3 grit =
-            lattice((turn * p - h * vec2(0.22, 0.34)) / 1.6) * (1.0 - smoothstep(0.5, 1.8, footprint));
-        float rough = (0.35 + 0.38 * cliff) * (1.0 - 0.64 * snow) * (1.0 - lake);
-        rough *= 1.0 - 0.60 * fineWeight;
-        float reliefValue = 0.62 * bands.x + broad.x + 0.8 * fine.x + 0.65 * grit.x;
-        vec2 slope = 0.42 * bands.yz + fine.yz + transpose(turn) * (broad.yz + 0.8 * grit.yz);
-        base *= clamp(1.0 + rough * reliefValue, 0.48, 1.53);
-        vec3 fractured = normalize(normal + rough * vec3(slope.x, 0.38 * bands.z, slope.y) * 0.32);
-        float exposed = snow * (1.0 - smoothstep(0.40, 0.82, fractured.y));
-        base = mix(base, rock, exposed * 0.68);
-        normal = fractured;
-    }
-
-    float cosine = max(0.0, dot(normal, frame.sun.xyz));
-    float visibility = 0.0;
-    if (cosine > 0.0 && frame.sun.y > 0.0) {
-        visibility = sunlightVisibility(h, fineWeight, footprint);
-    }
-    float ao = clamp(0.91 + 1.25 * data.convexity + 0.53 * data.ridge, 0.41, 1.26);
-    vec3 sky = skylight() * vec3(1.48, 1.21, 1.0) * ao * (0.37 + 0.63 * normal.y);
-    vec3 sun = sunlight(h * 0.001) * visibility;
-    vec3 radiance = base * (sky + sun * cosine);
-    if (lake > 0.0) {
-        float grazing = pow(1.0 - clamp(-ray.y, 0.0, 1.0), 5.0);
-        vec3 reflected = reflect(ray, normal);
-        float highlight = pow(clamp(dot(reflected, frame.sun.xyz), 0.0, 1.0), 280.0);
-        vec3 water = mix(photo * 0.76 + vec3(0.003, 0.015, 0.018), sky, 0.15 + 0.65 * grazing);
-        radiance = mix(radiance, water + sun * highlight * 2.5, lake);
-    }
-    return radiance;
-}
-
 // Different zoom levels can coexist within a draw. Fade missing neighbours
 // to their parents. Everything beyond the tile pyramid uses the same global
 // imagery that fills the visible disc from space.
 float tileHeight(PageSample page, vec2 offset) {
     vec3 uv = page.uv + vec3(offset / 256., 0.);
-    return textureLod(pageHeight, uv, 0.).r * 65535.;
+    return max(0.,pageElevation(page,uv));
 }
-// Three projections in Earth-fixed metres. The texture repeats every
-// 512 metres, a divisor of the camera origin period. Detail stays fixed to
-// the rocks through tile replacements, origin shifts and the date line.
-layout(set = 0, binding = 11) uniform sampler2D rockMap;
+#include "alpine.glsl"
+
+// All frequencies are integral divisors of the 8192 m origin period.
+// Fractures and strata stay fixed through tile changes and the date line.
 void fineRelief(inout vec3 albedo, inout vec3 slope, vec3 normal, float weight, float footprint) {
     if (footprint >= 39. || weight <= .001)
         return;
-    vec2 longitude = frame.stream.xz;
-    vec3 east = vec3(-longitude.y, longitude.x, 0.);
-    vec3 up = vec3(longitude * frame.globe.x, frame.globe.y);
-    vec3 south = vec3(longitude * frame.globe.y, -frame.globe.x);
-    mat3 axes = mat3(east, up, south);
-    float dip = dot(localOffset, localOffset) * frame.world.y / (1. + normal.y);
-    vec3 point = frame.surfaceOrigin.xyz +
-                 axes * (vec3(localOffset.x, -dip, localOffset.y) + normal * worldPosition.y);
-    vec3 uv = point / 512.;
-    float lod = log2(max(1., footprint));
+    mat3 axes = tangentToEarth();
+    vec3 point = seaPoint(axes, localOffset, normal.y) + (axes * normal) * worldPosition.y;
     vec3 plane = axes * slope;
-    vec3 w = plane * plane;
-    vec3 x = (textureLod(rockMap, uv.yz, lod).rgb * 2. - 1.) * w.x;
-    vec3 y = (textureLod(rockMap, uv.zx, lod).rgb * 2. - 1.) * w.y;
-    vec3 z = (textureLod(rockMap, uv.xy, lod).rgb * 2. - 1.) * w.z;
-    vec3 gradient = vec3(y.b + z.g, z.b + x.g, x.b + y.g);
+    vec4 grain = surfaceGrain(point, plane, 512., footprint);
+    float cliff = 1. - smoothstep(.51, .87, dot(slope, normal));
+    if (cliff > .0) {
+        vec2 bed = vec2(dot(point, vec3(1., -2., 1.)) / 2048., worldPosition.y / 512. + .011 * grain.w);
+        vec3 layer = textureLod(rockMap, bed, log2(max(1., footprint))).rgb * 2. - 1.;
+        grain.w += cliff * .69 * layer.r;
+        grain.xyz += .55 * cliff * layer.b * (axes * normal);
+    }
+    if (footprint < 5.) {
+        grain += .71 * (1. - smoothstep(1., 5., footprint)) * surfaceGrain(point, plane, 64., footprint);
+        if (footprint < .75)
+            grain += .56 * (1. - smoothstep(.18, .75, footprint)) * surfaceGrain(point, plane, 8., footprint);
+    }
+    // The DEM and reflectance image already contain relief at the
+    // scale of the measured ridges. Fade the fine rock normal into
+    // that measured slope as the camera backs away.
     float strength = weight * (1. - smoothstep(16., 39., footprint));
-    albedo *= 1. + strength * (x.r + y.r + z.r) * .42;
-    slope = normalize(slope + strength * .31 * (transpose(axes) * gradient));
+    strength *= 1.-.62*smoothstep(.28,2.85,footprint);
+    albedo *= clamp(1. + strength * grain.w * .53, .46, 1.55);
+    vec3 grainNormal = transpose(axes) * grain.xyz;
+    grainNormal -= slope * dot(slope, grainNormal);
+    slope = normalize(slope + strength * .38 * grainNormal);
+}
+float soundedDepth(PageSample page,vec2 shift) {
+    return max(0.,-pageElevation(page,page.uv+vec3(shift/256.,0.)));
 }
 // Blend the source samples before evaluating lighting. A pixel on a fading
 // tile edge pays for one material evaluation regardless of its parent count.
-void samplePage(PageSample page, float weight, inout vec3 photo, inout vec4 relief) {
-    photo += weight * textureLod(pagePhoto, page.uv, 0.).rgb;
-    float h = tileHeight(page, vec2(0.));
-    float e = tileHeight(page, vec2(1., 0.)), w = tileHeight(page, vec2(-1., 0.));
-    float n = tileHeight(page, vec2(0., -1.)), s = tileHeight(page, vec2(0., 1.));
-    vec2 gradient = vec2(e - w, s - n) / max(2., 2. * page.scale);
-    float ridge = (h - (e + w + n + s) * .25) / max(1., page.scale);
+void samplePage(PageSample page, vec2 mt, float weight, inout vec3 photo, inout vec4 relief,
+                inout Seafloor seafloor) {
+    vec4 sampleData=textureLod(pagePhoto, page.uv, 0.);
+    photo += weight*sampleData.rgb;
+    float signedLevel=pageElevation(page,page.uv);
+    if(page.bathymetry && sampleData.a>0.) {
+        float d=max(0.,-signedLevel);
+        vec2 grade=vec2(0.);
+        if(d<16. && page.scale<38.) {
+            vec2 probe=vec2(clamp(12./page.scale,1.,4.),0.);
+            grade=vec2(soundedDepth(page,probe)-soundedDepth(page,-probe),
+                       soundedDepth(page,probe.yx)-soundedDepth(page,-probe.yx))/(2.*page.scale*probe.x);
+        }
+        float trusted=weight*sampleData.a;
+        seafloor.path-=trusted*signedLevel;
+        seafloor.weight+=trusted;
+        seafloor.grade+=trusted*grade;
+        if(page.opticalDepth)seafloor.optical+=trusted;
+    }
+    float h = max(0.,signedLevel);
+    vec2 gradient;
+    float ridge;
+    if (frame.season.y > 0. && h > 1320. && page.scale < 86.)
+        mountainSlope(page, mt, h, gradient, ridge);
+    else {
+        float e = tileHeight(page, vec2(1., 0.)), w = tileHeight(page, vec2(-1., 0.));
+        float n = tileHeight(page, vec2(0., -1.)), s = tileHeight(page, vec2(0., 1.));
+        gradient = vec2(e - w, s - n) / max(2., 2. * page.scale);
+        ridge = (h - (e + w + n + s) * .25) / max(1., page.scale);
+    }
     relief += weight * vec4(h, gradient, ridge);
 }
-vec3 shadePages(vec3 photo, vec4 relief, vec3 normal, vec3 ray, float footprint) {
+vec3 shadePages(vec3 photo, vec4 relief, vec3 normal, float footprint, float beam, float skylightWeight, out float water,
+                out float pack) {
     float h = relief.x;
     vec2 gradient = relief.yz;
     float ridge = relief.w;
     vec3 slope = normalize(normal - vec3(gradient.x, 0., gradient.y));
-    float snow = smoothstep(.35, .82, dot(photo, luma));
-    vec3 albedo = .54 * photo + .35 * sqrt(photo) + vec3(.008, .012, .004);
-    albedo = mix(albedo, vec3(.78, .84, .92), .4 * snow);
-    float water = (1. - smoothstep(.0005, .028, length(gradient))) *
-                  max(ocean(photo, h),
-                      smoothstep(.006, .055, photo.b - photo.r) * (1. - smoothstep(.07, .19, photo.g)));
+    float brightness = dot(photo, luma);
+    float latitude = abs(normal.y * frame.globe.y - normal.z * frame.globe.x);
+    float snowline = mix(4950., 610., smoothstep(.26, .98, latitude));
+    float deposition =
+        smoothstep(snowline - 520., snowline + 310., h) * smoothstep(.54, .90, dot(slope, normal));
+    float snow = max(smoothstep(.35, .82, brightness), deposition * smoothstep(.13, .41, brightness));
+    snow *= smoothstep(-.13, -.01, photo.b - photo.r);
+    float barren;
+    pack = seasonalSnow(h, slope, normal, clamp(3.56 * ridge, -.56, .94));
+    vec3 albedo = mountainAlbedo(photo, h, pack, snow, barren);
+    albedo *= 1. - .19 * weatherRain() * (1. - snow);
+    water = waterFromPhoto(photo, h, gradient);
     if (frame.world.w == 2.) {
         albedo = mix(vec3(.08, .16, .06), vec3(.69, .78, .87), smoothstep(1300., 3600., h));
     }
-    float rock = smoothstep(.045, .55, length(gradient)) * (1. - water) * (1. - .60 * snow);
-    fineRelief(albedo, slope, normal, rock, footprint);
+    float rock = mix(.22, 1., smoothstep(.035, .55, length(gradient))) * (1. - water) * (1. - .69 * snow);
+    fineRelief(albedo, slope, normal, rock * (1. - .31 * barren), footprint);
     float solar = dot(normal, frame.sun.xyz);
-    float cosine = max(0., dot(slope, frame.sun.xyz));
-    vec3 sky = skyAt(solar) * vec3(1.38, 1.22, 1.) * (.65 + .35 * slope.y);
-    vec3 direct = sunlightAt(h * .001, solar);
-    vec3 color = albedo * (sky + direct * cosine) * clamp(1. + 1.22 * ridge, .54, 1.32);
-    if (water > 0.) {
-        float glare = pow(max(0., dot(reflect(ray, normal), frame.sun.xyz)), 160.);
-        vec3 lake = mix(blueWater(photo), sky, .06 + .52 * pow(1. - abs(dot(normal, ray)), 4.));
-        color = mix(color, lake * (.08 + .92 * smoothstep(-.06, .21, solar)) + direct * glare * .63, water);
-    }
-    return color;
+    float cosine = max(0., dot(slope, beamDirection()));
+    vec3 sky = mix(surfaceSky(h,localOffset), skyAt(solar), smoothstep(14000.,36000.,length(localOffset))) * vec3(1.38, 1.22, 1.) * (.65 + .35 * slope.y);
+    sky*=skylightWeight;
+    vec3 direct = beamLightAt(h * .001, dot(normal,beamDirection())) * beam;
+    return albedo * (sky + direct * cosine) * clamp(1. + .83 * ridge, .65, 1.24);
 }
-vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float distanceM, out float zoom) {
+vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float distanceM, float beam, float skylightWeight, out float zoom,
+                 out vec4 source, out float pack, out Seafloor seafloor) {
+    seafloor=Seafloor(0.,0.,vec2(0.),0.);
+    pack = 0.;
     vec3 result = vec3(0.);
     float parent = 1.;
     zoom = 0.;
+    source = vec4(0.);
     if (frame.stream.y > 0. && poleFade(angle) > 0.) {
         vec2 mt = mercatorOffset(angle);
         vec3 photo = vec3(0.);
         vec4 relief = vec4(0.);
         float target = pageLimit(angle, max(footprint * .67, distanceM / 1750.));
-        for (int z = min(13, int(ceil(target))); z >= 6 && parent > .0001; --z) {
+        for (int z = min(pageMaxZoom, int(ceil(target))); z >= 6 && parent > .0001; --z) {
             PageSample page;
             if (!lookup(mt, z, target, page))
                 continue;
             float alpha = page.weight * poleFade(angle);
-            samplePage(page, parent * alpha, photo, relief);
+            samplePage(page, mt, parent * alpha, photo, relief,seafloor);
             zoom += parent * alpha * float(z);
             parent *= 1. - alpha;
         }
         float weight = 1. - parent;
-        if (weight > .0001)
-            result = weight * shadePages(photo / weight, relief / weight, normal, ray, footprint);
+        if (weight > .0001) {
+            float water;
+            result = weight * shadePages(photo / weight, relief / weight, normal, footprint, beam, skylightWeight, water, pack);
+            pack *= weight;
+            source = vec4(photo, weight * water);
+        }
     }
     float night = 1. - smoothstep(-.2, .03, dot(normal, frame.sun.xyz));
     if (night > 0. && parent < 1.) {
         result += (1. - parent) * nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a,
-                                            dot(normal, frame.sun.xyz), mapUV(angle), distanceM);
+                                            dot(normal, frame.sun.xyz), angle, distanceM, source.rgb / (1. - parent));
     }
-    if (parent > .0001)
+    if (parent > .0001) {
         result += parent * worldSurface(normal, ray, distanceM, false);
+        if (distanceM < 62000.) {
+            vec3 photo = textureLod(earthPhoto, mapUV(angle), .0).rgb;
+            source += parent * vec4(photo, ocean(photo, worldPosition.y) *
+                                               (1. - smoothstep(36000., 62000., distanceM)));
+        }
+    }
     return result;
 }
 
 void main() {
     vec2 dx = dFdx(localOffset), dy = dFdy(localOffset);
+    float dhx = dFdx(worldPosition.y), dhy = dFdy(worldPosition.y);
     vec2 mapDx = dFdx(worldPosition.xz), mapDy = dFdy(worldPosition.xz);
     float footprint = max(length(dx), length(dy));
     vec3 ray = viewRay();
@@ -297,7 +248,7 @@ void main() {
     // the rasterizer's early depth rejection available even for these patches.
     if (mesh <= 0.) {
         color = displayColor(background(ray));
-        if (temporalTerrain)
+        if (temporalScene)
             color.a = 0.;
         return;
     }
@@ -311,28 +262,165 @@ void main() {
     vec2 bay = bayPosition(angle);
     float city = bayWeight(bay);
     vec2 bayDx = dFdx(bay), bayDy = dFdy(bay);
-    if (local < 1. && city < 1.)
-        surface = outsideAlps(angle, normal, ray, footprint, rangeM, zoom);
+    vec4 source = vec4(0.);
+    Seafloor seafloor=Seafloor(0.,0.,vec2(0.),0.);
+    float water=0.,lit=1.,coast=0.,coverage=0.,shelter=0.,gloss=0.;
+    float beam = sunTransmission(ray * rangeM);
+    vec2 valley=vec2(1.);
+    float pack = 0.;
+    if (city < 1.) {
+        float streamedPack = 0.;
+        if (local < 1.) {
+            valley=reliefVisibility(localOffset,worldPosition.y);
+            lit=valley.x;
+            surface = outsideAlps(angle, normal, ray, footprint, rangeM, beam*lit, valley.y,zoom, source, streamedPack,seafloor);
+        }
+        if (local > 0.) {
+            Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
+            float lake;
+            float span = max(length(vec3(dx, dhx)), length(vec3(dy, dhy)));
+            float pixel = 2. * frame.upTan.w * rangeM / frame.viewport.y;
+            vec3 alps = surfaceRadiance(data, footprint, span, pixel, fine, beam, lake, pack);
+            pack *= local;
+            if (frame.sun.y < .04)
+                alps +=
+                    nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y, angle, rangeM, data.photo);
+            surface = mix(surface, alps, local);
+            zoom = mix(zoom, 13. + 2. * fine, local);
+            source = mix(source, vec4(data.photo, lake), local);
+        }
+        // Both charts can cover a meadow. Retain the surveyed water
+        // and cleared road masks where only streamed tiles are present.
+        float snowCover = pack + (1. - local) * streamedPack;
+        vec4 land = vectorGround(angle, footprint, coverage);
+        float brook=.0;
+        if (coverage > .0) {
+            if(land.g>.001 && footprint<15.) brook=min(land.g,brookCoverage(angle,footprint));
+            // Alpine meadows already have survey colour and terrain
+            // lighting. Keep mapped paths without flattening the slope.
+            vec4 mapped = land;
+            mapped.b *= 1. - max(snowCover, local * smoothstep(1080., 1770., worldPosition.y));
+            mapped.r *= 1. - local * smoothstep(1180., 2120., worldPosition.y) * smoothstep(310., 1850., rangeM);
+            mapped.r *= 1. - pack;
+            // Forest polygons express canopy cover. Retain exposed rock
+            // and light gradients on steep ground underneath those crowns.
+            vec3 hill=cross(vec3(dx,dhx),vec3(dy,dhy));
+            float up=abs(hill.z)/max(1.e-7,length(hill));
+            mapped.b*=.14+.86*smoothstep(.49,.94,up);
+            // Mapped tree cover is a classification, not an unlit
+            // lawn. Keep the survey visible through the canopy.
+            mapped.b*=1.-.56*seafloor.weight;
+            mapped.b*=1.-smoothstep(.0,.071,brook);
+            surface = vectorSurface(surface, mapped, coverage, angle, ray, dx, dy, footprint, rangeM,
+                                    worldPosition.y,valley,gloss);
+        }
+        // A grazing pixel can see metres down the forest floor while
+        // still subtending only a few centimetres across the slope.
+        bool detailed = rangeM < 112. && footprint < .62;
+        bool forest = rangeM < 245. && footprint < 14. && (land.b > .79 || (coverage == 0. && source.g < .102));
+        if ((detailed || forest) && worldPosition.y > .55) {
+            vec2 mt = mercatorOffset(angle);
+            Habitat site = worldGrass(mt, land, coverage, source.rgb, local > .5 || (coverage == 0. && zoom >= 13.));
+            site.cover *= 1. - snowCover;
+            surface = grassFloor(surface, mt, site, rangeM, footprint, rockMap);
+            if (detailed)
+                surface = fieldScan(surface, mt, site.wood, site.cover, footprint);
+        }
+        if (frame.shadow.w > 0. && frame.site.w > 1. && rangeM < 6800.) {
+            vec2 chart = frame.site.xy + angle * vec2(frame.site.z, 6371000.);
+            float objects = visibility(vec3(chart.x, worldPosition.y, chart.y), vec3(0., 1., 0.));
+            surface *= 1. - (1. - objects) * (.19 + .46 * beam*lit);
+            lit*=objects;
+        }
+        if(snowfall()>0.){
+            vec3 slope=cross(vec3(dx,dhx),vec3(dy,dhy));
+            float top=abs(slope.z)/max(.000001,length(slope));
+            surface=freshSnow(surface,fract(mercatorOffset(angle)),footprint,top,land.r*coverage,lit*beam,worldPosition.y);
+        }
+        if (local < 1. && worldPosition.y < .5 && rangeM < 62000.) {
+            float openSea = deepOcean(angle, worldPosition.y) * (1. - local) *
+                            (1. - smoothstep(36000., 62000., rangeM));
+            source.a = max(source.a, openSea);
+            // Preserve Sentinel bottom detail in the optical model.
+            source.rgb = mix(source.rgb, vec3(.002, .012, .044),
+                             openSea * (1.-smoothstep(.001,.15,max(shallowSignal(source.rgb),marineSignal(source.rgb)))));
+        }
+        float mapped=land.g-brook;
+        if(brook>0.)
+            surface=mix(surface,streamRadiance(surface,localOffset,worldPosition.y,footprint,lit*beam),brook*coverage);
+        if(coverage>.02 && frame.site.w==4. && rangeM<1900. && footprint<4.2 && mapped<.99){
+            float level=lakeLevel(angle);
+            if(level>-10000.)
+                mapped=lakeEdge(surface,land,angle,worldPosition.y,level,footprint,rangeM,lit*beam,dot(normal,beamDirection()));
+        }
+        water = mix(source.a, mapped, coverage) * (1. - pack);
+        if (seafloor.optical > .0) {
+            // The dry strand and the channel migrate between passes.
+            // Use the measured infrared waterline across the bank and
+            // resume the regular mapping beyond this image footprint.
+            float path=seafloor.path/max(.0001,seafloor.weight);
+            // At the strand, a water pixel can still carry an old
+            // mosaic colour from another tide. Keep the optically thin
+            // water film up to the first dry centimetres of sand.
+            float wet=smoothstep(-.48,.035,path);
+            water=mix(water,wet,seafloor.optical);
+        }
+        // Positive on the wet side. A wider footprint measures proximity
+        // to a bank without relying on registration of the satellite pass.
+        if (coverage > .02 && footprint < 10. && brook<=0.) {
+            float valid;
+            vec4 shore = vectorGround(angle, 13., valid);
+            coast = (land.g - shore.g) * valid * coverage * (1. - smoothstep(3., 10., footprint));
+            if (coast < -.012)
+                surface = wetBank(surface, source.rgb, normal, localOffset, land, worldPosition.y, footprint,
+                                  coast, lit*beam);
+        }
+        if (water > .001)
+            shelter=waterShelter(angle,coverage,rangeM);
+    }
     if (city > 0.) {
-        vec3 localBay = bayRadiance(bay, worldPosition.y, ray, rangeM, footprint, bayDx, bayDy);
+        vec3 info;
+        float bayGloss;
+        vec3 localBay = bayRadiance(bay, worldPosition.y, ray, rangeM, footprint, bayDx, bayDy, beam,
+                                    info, bayGloss);
+        if (frame.sun.y < .04 && rangeM > 2100. && info.x < 1.) {
+            float distant = smoothstep(2100.,5600.,rangeM);
+            vec2 uv = mapUV(angle);
+            vec4 lightMap = textureLod(earthPhoto,uv,0.);
+            localBay += nightGlow(lightMap.a,frame.sun.y,angle,rangeM,lightMap.rgb) * (.82*distant);
+        }
+        gloss = mix(gloss, bayGloss, city);
         surface = mix(surface, localBay, city);
         zoom = mix(zoom, 16., city);
+        water = mix(water, info.x, city);
+        lit = mix(lit, info.y, city);
+        coast = mix(coast, info.z, city);
+        shelter = mix(shelter, bayShelter(bay), city);
+        coverage = mix(coverage, 1., city);
     }
-    if (local > 0.) {
-        Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
-        vec3 alps = surfaceRadiance(data, footprint, fine, ray);
-        if (frame.sun.y < .04)
-            alps += nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y, mapUV(angle), rangeM);
-        surface = mix(surface, alps, local);
-        zoom = mix(zoom, 13. + 2. * fine, local);
+    if (runwayInfo.x != 0u && away<27400. && footprint<145.) {
+        runwaySurface(angle,dx,dy,ray,worldPosition.y,rangeM,lit*beam,surface,water,gloss);
     }
-    if (frame.shadow.w > 0. && frame.site.w > 1. && rangeM < 6800.) {
-        vec2 chart = frame.site.xy + angle * vec2(frame.site.z, 6371000.);
-        float lit = visibility(vec3(chart.x, worldPosition.y, chart.y), vec3(0., 1., 0.));
-        surface *= mix(.44, 1., lit);
+    if (water > .001) {
+        vec3 waves = planetWater(source.rgb, normal, ray, localOffset, worldPosition.y, rangeM, footprint,
+                                 coverage, lit, max(.0, coast), shelter, angle, city,seafloor);
+        surface = mix(surface, waves, water);
+    }
+    if(lighting.bounds.w>0. && rangeM<158.) {
+        vec2 chart=frame.site.xy+angle*vec2(frame.site.z,6371000.);
+        vec3 pos=vec3(chart.x,worldPosition.y,chart.y);
+        float wet=weatherRain();
+        vec2 h=vec2(0.);
+        if(wet>.01) {
+            vec2 local=fract(mercatorOffset(angle))*512.;
+            h=(textureLod(rockMap,local*.25,max(0.,log2(max(.001,footprint)*20.))).yz-.5)*.046;
+        }
+        float snow=snowfall();
+        vec3 albedo=mix(vec3(.096,.088,.074),vec3(.58,.60,.63),snow);
+        surface+=localLight(pos,normalize(vec3(h.x,1.,h.y)),ray,wet,.94,albedo);
     }
     surface = cloudDeck(surface, ray, normal, rangeM);
-    vec3 result = aerialPerspective(surface, ray, rangeM * .001, worldPosition.y * .001);
+    vec3 result = aerialPerspective(surface, ray, rangeM * .001, worldPosition.y * .001, 1.);
     // Above the troposphere almost all of the optical depth is at the ground
     // end of the path. Integrate the exponential profile there analytically.
     if (frame.eye.y > 18000.) {
@@ -349,4 +437,15 @@ void main() {
     if (mesh < 1.)
         result = mix(background(ray), result, mesh);
     color = displayColor(result);
+    // Preserve zero for the analytical background. Only the temporal path
+    // samples this auxiliary channel; the direct sRGB attachment stays opaque.
+    if (temporalScene && water > .5)
+        color.a = skipLocalLight;
+    else if (temporalScene && color.a == 1. && rangeM < 600. && frame.site.w != 0.) {
+        vec3 sunlight = beamLight(worldPosition.y * .001) * (lit * beam * max(0., beamDirection().y));
+        vec3 diffuse = sunlight + surfaceSky(worldPosition.y) * vec3(1.39, 1.22, 1.);
+        color.a = diffuseHint(surface / max(diffuse, vec3(.012)), sunlight, diffuse);
+    }
+    if (temporalScene && gloss>.01 && rangeM<185. && water <= .5)
+        color.a=1.+gloss*(1.-water)*coverage;
 }

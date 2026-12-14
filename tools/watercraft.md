@@ -8,7 +8,7 @@ During the [Bay flight](../src/bay_flight.cpp), look east of the Golden Gate spa
 
 ## Geometry and movement
 
-Model coordinates are metres, with the bow along local −Z and the waterline at Y = 0. The [vehicle shader](../shaders/vehicle.vert) applies the per-instance hull colour to faces tagged with bit 24. Material 7 marks the wake. Its U coordinate runs from −1 to +1 across the wake and V from 0 at the stern to 1 at the trailing edge. The mesh sits 20 cm above the water and splits at its centreline so the [foam shader](../shaders/bay_water.glsl) can follow the hull without a diagonal kink. The wake turns with the vessel. It has no stored history.
+Model coordinates are metres, with the bow along local −Z and the waterline at Y = 0. The [vehicle shader](../shaders/vehicle.vert) applies the per-instance hull colour to faces tagged with bit 24. Material 7 marks the wake. Its U coordinate runs from −1 to +1 across the wake and V from 0 at the stern to 1 at the trailing edge. The mesh sits 20 cm above the water and splits at its centreline so the [foam shader](../shaders/vehicle_blend.frag) can follow the hull without a diagonal kink. The wake turns with the vessel. It has no stored history.
 
 Each moving vessel has its own pair of tangent straights joined by circular turns. A route specifies the two turn centres in Bay chart metres, turn radius, speed in metres per second and initial distance along the circuit. Sampling a timestamp directly gives the same pose whether the camera runs forwards, pauses or rewinds. The routes use fixed speed and sail trim and omit docking, wind, tide and collision response.
 

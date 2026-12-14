@@ -18,6 +18,37 @@ void advance(Flight& f, int frames, Vec3 keys = {}) {
         require(g.alt >= 15.999 && g.alt <= maxAltitude + .001, "surface to space range");
     }
 }
+void groundCamera() {
+    struct Level : HeightLayer {
+        double ground = 93.;
+        double sample(Geo, double, double) const override { return ground; }
+    } elevation;
+    Terrain terrain{};
+    terrain.pages = &elevation;
+    Flight f(terrain);
+    f.cam.eye = position(48.85, 2.32, 670.);
+    f.cam.yaw = 0.;
+    f.walk();
+    auto start = geographic(f.cam.eye);
+    require(!f.globe && f.groundHeight && std::abs(start.alt - 94.7) < .001, "walk at eye level");
+    f.cam.pitch = 90 * rad;
+    for(int i=0;i<60;i++) f.tick(1./60.,{0,0,1},false);
+    auto g = geographic(f.cam.eye);
+    auto step = (g.lat-start.lat)*rad*radius;
+    require(std::abs(g.alt - start.alt) < .001 && step > 1.3 && step < 1.56, "walk follows heading");
+    elevation.ground = 83.5;
+    f.followTerrain();
+    require(std::abs(geographic(f.cam.eye).alt-85.2)<.001, "late DEM follows camera");
+    f.tick(1.,{0,-1,0},true);
+    require(*f.groundHeight==.8,"walking lower bound");
+    f.walk();
+    require(!f.groundHeight && geographic(f.cam.eye).alt>99.49,"return to flight clearance");
+    f.walk();
+    f.preset(5);
+    require(!f.groundHeight && f.globe,"leave walk on preset");
+    f.zoom(2.);
+    require(std::abs(f.cam.fov-6.*rad)<1.e-9,"long lens zoom bound");
+}
 void interaction() {
     Flight f({});
     require(f.globe && !f.autoplay, "interactive launch");
@@ -71,6 +102,164 @@ void interaction() {
     f.preset(0, 280.);
     f.chapter(true);
     require(f.time == 0 && f.autoplay, "restart after the orbit");
+}
+void mapControls() {
+    constexpr double aspect = 1.6;
+    Flight f({});
+    f.cam.eye = position(35., 179.9999, 2000.);
+    f.overhead();
+    auto target = [&](double x = 0., double y = 0.) {
+        auto picked = Orbit::pick(f.cam, {}, x, y, aspect);
+        require(picked.has_value(), "visible map target");
+        return picked->focus;
+    };
+    auto origin = target();
+    f.mapPan(.13, .08, aspect);
+    require(geographic(f.cam.eye).lon < -179. && geographic(f.cam.eye).lat < 35. &&
+                length(target(-.26, -.16) - origin) < .001,
+            "map arrows travel in screen directions across the date line");
+    auto centre = target();
+    f.mapZoom(1.);
+    advance(f, 90);
+    require(std::abs(geographic(f.cam.eye).alt - 1000.) < .001, "map plus doubles the scale");
+    f.mapZoom(-1.);
+    advance(f, 90);
+    require(std::abs(geographic(f.cam.eye).alt - 2000.) < .001, "map minus reverses plus");
+    f.toggle3D();
+    advance(f, 12);
+    require(f.inMap() && std::abs(f.mapTilt() - 25.) < .001, "tilt has a smooth midpoint");
+    advance(f, 14);
+    require(std::abs(f.mapTilt() - 50.) < .001 && length(target() - centre) < .001, "3D keeps centre");
+    f.mapTurn(40., 4.);
+    require(std::abs(f.mapTilt() - 54.) < .001 && f.cam.yaw > 39. * rad, "relative map turn");
+    f.resetMap(true, false);
+    advance(f, 26);
+    require(std::abs(f.mapTilt() - 54.) < .001 && std::abs(f.cam.yaw) < 1.e-7 &&
+                length(target() - centre) < .001,
+            "north reset preserves tilt and centre");
+    f.mapTurn(-30., 0.);
+    f.resetMap(false, true);
+    advance(f, 26);
+    require(std::abs(f.mapTilt()) < .001 && std::abs(f.cam.yaw + 30 * rad) < .0001 &&
+                length(target() - centre) < .001,
+            "top down preserves bearing and centre");
+    f.mapTurn(85., 40.);
+    auto selected = target(.25, .35);
+    f.click(.25, .35, aspect, false);
+    f.drag(50., -3., .39, .33, aspect, false);
+    advance(f, 1);
+    require(length(target(.39, .33) - selected) < .001 && std::abs(f.mapTilt() - 40.) < .001,
+            "ordinary drag pans a tilted map");
+    f.click(.39, .33, aspect, true);
+    advance(f, 115);
+    require(length(target() - selected) < .001 && f.orbit && f.orbit->range < 650.,
+            "double click centres and approaches the selected point in 3D");
+    f.resetMap(true, true);
+    advance(f, 26);
+    require(f.globe && !f.orbit && std::abs(f.cam.yaw) < 1.e-7 && length(target() - selected) < .001,
+            "reset restores north-up map over the same point");
+    f.toggle3D();
+    advance(f, 26);
+    f.toggle3D();
+    advance(f, 26);
+    require(f.globe && length(target() - selected) < .001, "2D and 3D round trip");
+}
+void mapTransfer() {
+    Flight f({}, 1, 9.);
+    auto start = f.cam;
+    f.explore();
+    advance(f, 1);
+    require(f.inMap() && !f.autoplay && length(start.eye - f.cam.eye) < .001 &&
+                length(start.forward() - f.cam.forward()) < 1.e-7,
+            "take over a guided camera without a jump");
+    f.setLocalTime(16.5);
+    f.setWeather(Weather::Snow);
+    f.mapZoom(2.);
+    f.resetMap(true, true);
+    advance(f, 7);
+    f.stopMap();
+    start = f.cam;
+    advance(f, 60);
+    require(f.inMap() && length(start.eye - f.cam.eye) < .001 &&
+                length(start.right() - f.cam.right()) < 1.e-7,
+            "stop interrupts map turn and zoom");
+    require(f.sky.closest() == Weather::Snow && std::abs(f.localTime() - 16.5) < .01,
+            "map controls preserve environment");
+    f.toggleOrbit();
+    require(f.orbit && !f.inMap(), "explicit object orbit remains separate");
+    f.walk();
+    f.cam.pitch = 19. * rad;
+    f.explore();
+    f.mapTurn(18., 32.);
+    require(f.cam.pitch > 18. * rad, "sky transfer accepts input without jumping");
+    f.tick(.5, {}, false);
+    require(f.inMap() && !f.groundHeight && std::abs(f.mapTilt() - 32.) < .001,
+            "new map input survives transfer");
+    f.preset(5);
+    f.mapZoom(1.25, .04, .08, 1.6);
+    Flight other = f;
+    for (int i = 0; i < 12; ++i)
+        f.tick(1. / 30., {}, false);
+    for (int i = 0; i < 48; ++i)
+        other.tick(1. / 120., {}, false);
+    require(length(f.cam.eye - other.cam.eye) < .001, "pointer zoom is frame-rate independent");
+    f.mapTurn(17., 50.);
+    f.mapZoom(1.25, -.04, .05, 1.6);
+    other = f;
+    f.tick(.4, {}, false);
+    advance(other, 24);
+    require(length(f.cam.eye - other.cam.eye) < .001 && length(f.cam.right() - other.cam.right()) < 1.e-7,
+            "tilted pointer zoom is frame-rate independent");
+}
+void mapTerrain() {
+    struct Bridge : ObjectLayer {
+        std::optional<ObjectHit> intersect(Vec3, Vec3) const override { return ObjectHit{70., 42, "Bridge"}; }
+        double ground(Geo, double, double) const override { return 8.; }
+    } bridge;
+    Terrain terrain{};
+    terrain.objects = &bridge;
+    Flight f(terrain);
+    f.cam = {position(35., -3., 100.), 0., -90. * rad};
+    f.overhead();
+    f.click(0., 0., 1., false);
+    advance(f, 5);
+    require(f.globe->anchor && std::abs(f.globe->anchor->alt - 8.) < .001 &&
+                std::abs(geographic(f.cam.eye).alt - 100.) < .001,
+            "map grabs the corrected riverbed below a bridge");
+    f.globe.reset();
+    f.click(0., 0., 1., true);
+    require(f.orbit && f.orbit->object && f.orbit->object->feature == 42 && !f.inMap(),
+            "double click in flight picks an object");
+    f.explore();
+    f.mapTurn(20., 35.);
+    require(f.inMap() && f.orbit && f.orbit->object && std::abs(geographic(f.orbit->focus).alt - 30.) < .001,
+            "map takes over a selected object orbit");
+
+    struct Hills : HeightLayer {
+        double sample(Geo g, double, double) const override {
+            return 1500. + 400. * std::sin(g.lat * 90.) + 150. * std::cos(g.lon * 240.) +
+                   75. * std::sin(g.lat * 680.);
+        }
+    } hills;
+    f.terrain.objects = nullptr;
+    f.terrain.pages = &hills;
+    Geo g{.034, 179.995, 0.};
+    f.cam = {position(g.lat, g.lon, f.terrain.surface(g) + 25.), 0., -90. * rad, 40. * rad};
+    f.overhead();
+    f.mapTurn(45., 50.);
+    auto selected = Orbit::pick(f.cam, f.terrain, -.25, .25, 1.5);
+    require(selected.has_value(), "slope in view");
+    f.mapZoom(1., -.25, .25, 1.5);
+    for (int i = 0; i < 90; ++i) {
+        advance(f, 1);
+        Geo eye = geographic(f.cam.eye);
+        require(eye.alt >= f.terrain.surface(eye) + 15.999 &&
+                    length(unit(selected->focus - f.cam.eye) - f.cam.ray(-.25, .25, 1.5)) < 1.e-6,
+                "steep slopes preserve anchor and clearance during approach");
+    }
+    auto before = f.cam.eye;
+    advance(f, 60);
+    require(length(before - f.cam.eye) < .001, "clearance on slopes does not cause camera drift");
 }
 void navigation() {
     Flight f({});
@@ -127,6 +316,10 @@ void places(const std::filesystem::path& data) {
                     index.current()->target.alt == pin.target.alt,
                 "landmark search and model name");
     }
+    for(auto name: {"Nāpali Coast","Na Pali","Kauaʻi","Exuma","Whitsundays","Thames Estuary"}) {
+        index.edit(name);
+        require(index.current() && index.current()->target.alt>0.,"coastal chart destinations");
+    }
     index.edit(" -34.2, +179.9");
     require(index.current() && std::abs(index.current()->target.lat + 34.2) < .001, "decimal coordinates");
     index.edit("90 -180");
@@ -156,7 +349,11 @@ void equator() {
 }
 } // namespace
 int main(int argc, char** argv) {
+    groundCamera();
     interaction();
+    mapControls();
+    mapTransfer();
+    mapTerrain();
     equator();
     navigation();
     places(argc > 1 ? argv[1] : "data");

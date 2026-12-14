@@ -1,4 +1,5 @@
 #include "district.hpp"
+#include "regions.hpp"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -28,6 +29,36 @@ int main(int argc, char** argv) {
     frame.shadow.w = 1;
     frameShadow(frame, true);
     check(frame.shadow.w == 1 && frame.site.w == 1 && std::abs(frame.bay.x) < .01, "near shadow");
+    check(shadowAtlas::supported(16384, 16384, -32768, 32767), "large shadow viewport");
+    check(!shadowAtlas::supported(8192, 16384, -32768, 32767) &&
+              !shadowAtlas::supported(16384, 16384, -4096, 32767), "clipped viewport fallback");
+    auto lowFrame = frame;
+    lowFrame.sun = {.6f, .8f, 0.f, 0.f};
+    lowFrame.eye.y = 11.f;
+    lowFrame.celestial.z = lowFrame.weather.x = 0;
+    frameShadow(lowFrame, true, 9.f, true);
+    check(lowFrame.shadow.w == 2.f, "low-altitude sun cascade");
+    auto snapped = [&](float pos) {
+        float cells = pos * lowFrame.shadow.z * shadowAtlas::farSide;
+        return std::abs(std::round(cells) - cells) < .001f;
+    };
+    check(snapped(lowFrame.shadow.x) && snapped(lowFrame.shadow.y), "stationary shadow grid");
+    lowFrame.eye.y = 159.f;
+    frameShadow(lowFrame, true, 9.f, true);
+    check(lowFrame.shadow.w > 1.f && lowFrame.shadow.w < 2.f, "shadow crossover");
+    float pitch = 1.f / (lowFrame.shadow.z * shadowAtlas::farSide);
+    lowFrame.eye.y = 200.f;
+    frameShadow(lowFrame, true, 9.f, true);
+    check(lowFrame.shadow.w > .66f && lowFrame.shadow.w < 1.f &&
+              std::abs(1.f / (lowFrame.shadow.z * shadowSize) - pitch) < .0001f, "continuous shadow pitch");
+    lowFrame.eye.y = 309.f;
+    frameShadow(lowFrame, true, 9.f, true);
+    check(lowFrame.shadow.w == 1.f, "full atlas at altitude");
+    lowFrame.eye.y = 11.f;
+    lowFrame.stream.w = 1.f;
+    lowFrame.weather = {.98f, 500.f, 2400.f, .2f};
+    frameShadow(lowFrame, true, 9.f, true);
+    check(lowFrame.shadow.w == 1.f, "full atlas below an overcast");
     frame.sun.y = -1;
     frameShadow(frame, true);
     check(frame.shadow.w == 0, "night skip");
@@ -43,13 +74,23 @@ int main(int argc, char** argv) {
     check(scene.buildings.size() > 160000 && scene.buildings.size() < 250000, "city coverage");
     check(scene.buildings.size() == scene.identities.size(), "stable footprint keys");
     uint32_t total = 0, words = 0;
-    size_t tall = 0;
+    size_t tall = 0, surveyed = 0, clipped = 0, wood = 0, figs = 0;
     for (auto& b : scene.buildings) {
         check(recipe(scene.identities[size_t(&b - scene.buildings.data())]) == b.seed,
               "footprint identity after reordering");
         check(b.center.y > b.base && b.center.w > 0 && b.axes.z > .1 && b.axes.w > .1 && b.bin < farTree,
               "valid shape");
         check(b.count >= 3 && b.count * 9 - 6 <= scene.table.draws[b.bin].vertices, "geometry bin");
+        if (b.equipment.w > 0) {
+            ++surveyed;
+            bool gable = architecture::gabled(b);
+            clipped += gable && b.count > 4;
+            wood += architecture::wallOf(b) == architecture::Siding;
+            check(architecture::regionOf(b) == architecture::California, "residential chart code");
+            check(architecture::roofVertices(b.count, {}, gable) <= scene.table.draws[b.bin].vertices,
+                  "clipped roof fits colour and shadow draws");
+            check(!gable || b.equipment.z == 0, "mechanical unit on a ridge");
+        }
         check(b.first + b.count <= scene.points.size() &&
                   b.roof + (b.count - 2) * 3 <= scene.triangles.size(),
               "bounded mesh");
@@ -57,6 +98,22 @@ int main(int argc, char** argv) {
     }
     check(tall > 90, "downtown skyline");
     auto& table = scene.table;
+    if (std::filesystem::exists(data / "bay.street-trees.bin")) {
+        auto bay = table.region[1];
+        check(table.streetTreeCount > 0 && table.firstStreetTree >= bay.firstTree &&
+                  table.firstStreetTree + table.streetTreeCount == bay.firstTree + bay.crowns,
+              "street tree range belongs to Bay");
+        for (uint32_t i = 0; i < table.streetTreeCount; ++i) {
+            const auto& tree = scene.trees[table.firstStreetTree+i];
+            const uint32_t h = tree.traits & 255u, dbh = (tree.traits >> 24u) & 63u;
+            figs += (tree.traits >> 30u) == 3;
+            check(h >= 12 && h <= 119 && dbh >= 4 && dbh <= 60 &&
+                      ((tree.traits >> 30u) != 3 || !(tree.traits & 256u)),
+                  "street tree profile");
+        }
+    }
+    std::cout << surveyed << " residential matches, " << wood << " siding, " << clipped << " clipped roofs, "
+              << figs << " pruned street trees\n";
     for (uint32_t i = 0; i < table.draws.size(); i++) {
         auto d = table.draws[i];
         check(d.firstVertex == i << 14 && d.start == total && d.instances == 0 && d.vertices < 16384,

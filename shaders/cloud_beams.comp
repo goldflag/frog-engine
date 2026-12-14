@@ -1,0 +1,53 @@
+#version 450
+#include "cloud_scud.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Reserve the first channel for transmission through both layers.
+// The other three follow successive thirds of the main deck, so a hill
+// emerging through the low bank can receive sunlight again.
+vec4 sunlightColumn(vec2 offset) {
+    vec2 limits=cloudLimits();
+    float base=limits.x;
+    float layer=limits.y-limits.x;
+    float mu = max(beamDirection().y, .079);
+    CloudField field = cloudField();
+    vec3 start = vec3(offset.x, 0., offset.y);
+    float slope = mu + dot(offset, beamDirection().xz) * frame.world.y;
+    float curvature = (1. - mu * mu) * frame.world.y;
+    float datum = dot(offset, offset) * (.5 * frame.world.y);
+    vec3 sun = vec3(beamDirection().x, mu, beamDirection().z);
+    vec4 result = vec4(1.);
+    float total = 0.;
+    for (int i = 11; i >= 0; --i) {
+        float h = (float(i) + .5) / 12.;
+        float level = base + h * layer - datum;
+        float path = 2. * level / (slope + sqrt(max(0., slope * slope + 2. * curvature * level)));
+        vec3 delta = field.eastUpSouth * (start + path * sun);
+        vec3 profile=cloudColumn(offset+path*sun.xz,base+h*layer);
+        float coverage=profile.x>0. ? cloudSample(field,delta,profile.x,0.,.042,profile.y).density : 0.;
+        total += (.010 * layer / (12. * mu)) * coverage;
+        if (i % 4 == 0)
+            result[1+i/4] = exp(-total);
+    }
+    if (hasScud()) {
+        for (int i = 0; i < 3; ++i) {
+            float h = (float(i) + .5) / 3.;
+            float level = frame.scud.y + h * frame.scud.z - datum;
+            float path = 2. * level / (slope + sqrt(max(0., slope * slope + 2. * curvature * level)));
+            vec3 delta = field.eastUpSouth * (start + path * sun);
+            total += (.011 * frame.scud.z * frame.scud.w / (3. * mu)) * scudDensity(field,delta,h,0.);
+        }
+    }
+    result.x = exp(-total);
+    return result;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int side = imageSize(cloudLight).x;
+    vec2 p = (vec2(px)+.5)/float(side);
+    vec4 beam = vec4(1.);
+    if (beamDirection().y > -.075)
+        beam = sunlightColumn((p-.5)*lightMapSpan);
+    imageStore(cloudLight,ivec3(px,0),beam);
+}

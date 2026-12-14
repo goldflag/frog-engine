@@ -1,6 +1,6 @@
 # Frog Engine
 
-Fly from the Pacific into downtown San Francisco, between the towers of the Golden Gate Bridge and back past Alcatraz. Press **5** to explore Earth at any time. Checkpoint 3 uses C++20, SDL3 and Vulkan 1.3. The globe, free camera, object orbits, guided flights and offscreen captures share one world.
+Fly around a spherical Earth, explore a city on foot or move from orbit into a weather front over the Alps. The same C++20, SDL3 and Vulkan renderer drives the viewer, guided flights and offscreen captures. The desktop app opens on an interactive globe.
 
 ## Start here
 
@@ -8,12 +8,43 @@ Fly from the Pacific into downtown San Francisco, between the towers of the Gold
 - **Windows x64** — Extract the whole `Windows-x64.zip` folder and start `frog.exe`. The machine needs a Vulkan 1.3 driver. Double-click `Run diagnostics.cmd` for local captures and timing logs.
 - **Linux x64** — Extract `Linux-x64.tar.gz` and run `./Linux-x64/run.sh`. Install the [runtime dependencies](tools/linux.md#run-on-a-linux-machine) on the target machine.
 
-In a prepared checkout, start the Bay flight offline or jump straight into the city.
+**Drag to move, scroll or pinch to zoom, and double-click to get closer.** Hold **Shift** while dragging to rotate and tilt. The compass restores north. **2D** looks straight down again. The home button takes you back to the whole Earth.
+
+- Click **Search places or coordinates** or a name on the globe. Try `London, Canada` or `35.361, 138.727`. Click the layers button to hide or show place names.
+- Right-click a point to copy its latitude and longitude, fly closer or enter **Ground view**. Use **Map** at the bottom to return from ground view or a flight.
+- Open **Time & weather** to scrub the local solar clock, play a day, try sunset, or change the sun path through the year. **Weather** has 11 presets, airport reports, cloud cover, haze and lightning. **Wind & sea** changes wind speed and direction and switches ocean waves on and off.
+- Select **Tours** to start a guided flight. The question mark opens navigation help. **Tab** hides the controls and place names while keeping the imagery credits visible.
+
+### Guided flights
+
+In a prepared checkout, these commands start the world tour, a rainstorm in London and a walk at Ocean Beach.
 
 ```sh
-./run.sh --offline
-./run.sh --offline --view 0 --time 29
+./run.sh --offline --view 15
+./run.sh --offline --view 11 --time 48 --weather rain
+./run.sh --offline --ground 37.777615 -122.51595 2.6 348 5 --hour 12.54 --weather fair
 ```
+
+Press **J** to start or restart the tour. The flight lasts 4 minutes 28 seconds and loops. `--view 15 --time 71` jumps to Paris. Each location also has a longer independent flight.
+
+| Time on tour | Destination | Key | Separate view |
+|---:|---|---|---:|
+| 0 s | [New York Harbor and Manhattan](tools/manhattan.md) | F1 | 10 |
+| 32 s | [Westminster to Tower Bridge](tools/european_landmarks.md) | F2 | 11 |
+| 71 s | [Paris at golden hour](tools/paris.md) | F3 | 12 |
+| 108 s | [Alpine sunset to Milan](tools/weather.md) | F6 | 14 |
+| 198 s | [Tokyo at dusk](tools/tokyo.md) | F4 | 13 |
+| 240 s | [San Francisco](tools/landmarks.md) | 0 | 0 |
+
+Press **F7** for the [Nā Pali Coast flight](tools/coastal_relief.md). `./run.sh --offline --view 16 --date 2025-05-29` starts above Honopū Beach. The flight descends to the surf before turning toward Kalalau Valley. Press **Right** to advance a chapter, **Space** to pause or **V** to change the weather.
+
+For [night flying](tools/night_sky.md) try `./run.sh --offline --at 37.819 -122.484 114 77 13 --fov 35 --utc 2025-11-06T03:15:00Z --weather clear`.
+
+Search for **Exuma** or **Hill Inlet** to inspect the [tropical shallows](tools/shallow_banks.md) and [coastal woodland](tools/canopy_tiles.md).
+
+Press **5** for the globe, **F** to search, **X** to follow the ground and **V** to change weather. **M** requests airport observations. Use `--offline` to limit the session to packaged and cached data. `./run.sh --view 15 --chapters` prints tour markers. `python3 tools/planet-tour.py --world` records one loop with chapters to `build/World Tour.mp4` using FFmpeg.
+
+### San Francisco flight
 
 Use **Left** and **Right** to step through the Bay chapters. Press **Space** to pause. Double-click a tower or bridge while flying to orbit the point you picked. Drag to rotate and scroll to zoom. The display shows the name and altitude of the selected structure. Press **O** to release it. The camera can pass through objects in free flight.
 
@@ -31,37 +62,48 @@ Use **Left** and **Right** to step through the Bay chapters. Press **Space** to 
 | 222 s | Return along the Embarcadero |
 | 246 s | Continuous downtown orbit |
 
-`./run.sh --chapters` lists every jump point. With FFmpeg installed, `python3 tools/planet-tour.py --bay` records the route and the first 12 seconds of the orbit as a chaptered 1080p60 film in `build/San Francisco.mp4`. Use `--highlights` for a 48-second edit including a night flight.
+`./run.sh --view 0 --chapters` lists the Bay jump points. With FFmpeg installed, `python3 tools/planet-tour.py --bay` records the route and the first 12 seconds of the orbit as a chaptered 1080p60 film in `build/San Francisco.mp4`. Use `--highlights` for a 48-second edit including a night flight.
 
-Try **6** for the 32-second descent, **7** to follow the lakes into Milan and **9** for a circuit of Mount Fuji. Press **5** to return to space. Drag to move the globe and zoom with the wheel or trackpad. Right-drag to tilt into an orbit, then press **G** to look straight down again.
+Try **6** for the 32-second descent, **7** to follow the lakes into Milan and **9** for a circuit of Mount Fuji. Press **5** to return to the opening globe.
 
-Press **F** to find a city or paste coordinates such as `35.361, 138.727`. Use the arrows to choose a result. Press **Enter** to fly there in daylight or **Shift+Enter** to keep the sun fixed. Try `London, Canada` to narrow a search by country. The [local index](tools/places.md) covers 7,342 cities and towns and 18 built-in destinations including `Coit Tower`, `Golden Gate Bridge` and `181 Fremont`.
+Press **F** to find a city or paste coordinates such as `35.361, 138.727`. Use the arrows to choose a result. Press **Enter** to arrive at 14:30 local solar time or at your manually selected hour. **Shift+Enter** keeps the sun fixed relative to Earth. Try `London, Canada` to narrow a search by country. The [local index](tools/places.md) covers 7,342 cities and towns plus built-in destinations including `Coit Tower`, `Golden Gate Bridge` and `181 Fremont`.
 
-Interactive sessions request visible imagery and elevation tiles from EOX and AWS over HTTPS. The providers receive tile coordinates. Search text stays on the device. Use `./run.sh --offline` or `frog.exe --offline` for a completely local session. The packaged globe, Bay scene, Alpine layers, forests, 669 starter tiles and previously cached tiles remain available. An offline search with no nearby detail stops at a regional scale.
+Interactive sessions fetch visible satellite, elevation and [vector pages](tools/vector_tiles.md) from EOX, AWS and OpenFreeMap over HTTPS. Those providers receive tile coordinates. Search stays local. The optional [airport weather feed](tools/weather.md) downloads a global file from NOAA. An offline flight can use the globe, regional charts, starter tiles, five city packs and previous downloads. Away from those areas the terrain can be much coarser.
 
 ## Controls
 
 | Input | Effect |
 |---|---|
-| 0, Left, Right | Start the Bay flight, previous chapter, next chapter |
+| J, Left, Right | Start the world tour, previous chapter, next chapter |
+| F1 / F2 / F3 / F4 / F6 / F7 | Manhattan, London, Paris, Tokyo, the Alpine front, Nā Pali Coast |
+| 0 | Fly through the Bay |
+| X | Enter or leave ground-following mode. Scroll to change walking speed |
+| V / M | Cycle [weather presets](tools/weather.md), toggle nearby airport reports |
 | 1 / 2 / 3 / 4 | Eiger, Aletsch Glacier, stratosphere, Alpine sunset |
 | 5 / 6 / 7 | Interactive globe, orbit to Eiger, Switzerland to Milan |
 | 8 / 9 | Europe at night, Mount Fuji |
-| Space | Pause or resume the active route. From view 5, start the descent |
+| Space | Stop map movement or pause and resume the active route |
 | Drag, wheel or pinch | Move the globe and zoom around the cursor |
 | Double-click on the globe | Centre the chosen point and move closer |
-| Right drag or Ctrl+drag on the globe | Tilt into orbit. Drag to rotate, scroll to change distance |
+| Shift + drag or middle drag | Rotate and tilt around the centre. A normal drag pans even while tilted |
+| Shift + scroll | Tilt up or down |
+| Right drag or Control + drag on Mac | Zoom and tilt together |
+| Command + drag on Mac, Ctrl + drag elsewhere | Look around from the current camera position |
+| Right-click | Inspect coordinates and ground elevation, copy coordinates, fly closer or enter ground view |
+| Arrows on the map | Pan. Hold Shift to turn or tilt, Alt to move more slowly |
+| N / U / R | Face north, look straight down, reset both |
+| Home | Fly back to the whole Earth |
 | G / O | Look down from the current position, toggle orbit around the centre of the view |
 | Double-click while flying | Orbit the selected building, bridge or terrain point |
 | W / S, A / D, Q / E | Take over the camera. Move forward/back, sideways, down/up |
 | Drag and scroll in free flight | Look around and change speed. Hold Shift for 6× boost |
-| F | Find a place. Click or press Enter to fly. Esc closes the panel |
-| + / − | Narrow or widen the vertical field of view |
+| F or / | Find a place. Click or press Enter to fly. Esc closes the panel |
+| + / − | Zoom the map, or change the field of view in flight |
 | [ / ], T | Move the sun by 15 minutes, toggle the day cycle |
 | C / L | Toggle clouds, cycle through mesh levels, bare relief, tile levels and normal imagery |
-| H / Tab | Toggle controls, toggle instruments |
+| H / I / Tab | Toggle help, performance readouts or the whole interface |
 | F12 | Save a PNG in `~/Pictures/Frog Engine` in the Mac app or `captures/` in other builds |
-| F5 / Esc | Reload compiled shaders, quit |
+| F5 / Esc | Reload compiled shaders, dismiss a panel or stop a trip. Esc exits from an unobstructed view |
 
 ## Build from source
 
@@ -79,11 +121,11 @@ python3 tools/places.py
 ./run.sh
 ```
 
-Only the [global maps](tools/planet.md) and the tracked HUD atlas are required for the globe. Without the Bay terrain the viewer starts in view 5. To match the packaged flights, prepare these layers in order. The tools cache large downloads under `.build/`. The Bay layer needs its baked textures, so finish the bake before starting the city. Use `--no-city` during a partial bake.
+Only the [global maps](tools/planet.md) and the tracked HUD atlas are required for the globe. Interactive launches default to view 5. With no explicit view, offscreen jobs use the world tour when the city pack is present, the Bay flight with the Bay pack, or the globe otherwise. To match the packaged flights, prepare these layers in order. The tools cache large downloads under `.build/`. The Bay layer needs its baked textures, so finish the bake before starting the city. Use `--no-city` during a partial bake.
 
 ```sh
 uv run tools/alps.py
-uv run tools/swiss.py
+uv run tools/swiss.py --regional
 uv run tools/starter.py
 uv run tools/bay_surface.py
 uv run tools/city_buildings.py
@@ -93,15 +135,34 @@ done
 uv run tools/foliage.py
 uv run tools/bay_pack.py
 uv run tools/bay_detail.py
+uv run tools/bay_coast.py
+uv run tools/bay_outcrops.py
+uv run tools/bay_streets.py
+uv run tools/bay_trees.py
+uv run tools/materials.py
 uv run tools/texture_pack.py
-./run.sh --view 0 --offline
+uv run tools/ocean_colour.py
+uv run tools/night_sky.py
+uv run tools/night_radiance.py
+uv run tools/light_starter.py
+uv run tools/runways.py
+uv run tools/coastal_relief.py
+uv run tools/shallow_banks.py
+uv run tools/canopy_tiles.py
+for city in manhattan london paris tokyo milan napali exuma whitsunday southend ksfo rjtt; do
+    uv run tools/city_starter.py "$city"
+done
+uv run tools/urban_relief.py
+./run.sh --view 15 --offline
 ```
 
-The [Alpine chart](tools/alps.md) covers 128 km square at 31.25 m per texel. The [Swiss inset](tools/swiss.md) adds 6 m sampling over 24.576 km square. The [starter set](tools/starter.md) adds 72.6 MiB of compressed image and height pairs around the Bay, Bernese Alps, Lombardy and Fuji.
+The [airfield layer](tools/airfields.md) adds paved runways, markings and lighting worldwide. [San Francisco and Haneda](tools/airside.md) also have terminals, control towers and parked aircraft.
+
+The [Alpine chart](tools/alps.md) covers 128 km square at 31.25 m per texel. The [Swiss inset](tools/swiss.md) adds 6 m sampling over 24.576 km square. The [starter set](tools/starter.md) supplies image and height pairs along the routes. The city packs extend that set and add vectors. Run `urban_relief.py` after downloading the Paris, Tokyo and Milan pages.
 
 The [Bay chart](tools/bay_surface.md) covers 24.576 km square. Terrain spacing is 6 m. Aerial imagery uses a 3 m regional layer, 0.5 m downtown sampling and 64 optional high-resolution cells along the route. [Building footprints](tools/city_buildings.md) include estimated heights where survey values were missing. The [canopy tool](tools/landcover.md) can reuse a compatible local map cache via `--cache PATH`. All runtime data stays in `data/`.
 
-`bay_detail.py` is optional. `texture_pack.py` is also optional for source builds. It converts the globe, Alpine charts and foliage to BC7 with prefiltered mip levels. Repack a layer after changing its raw copy. The packager chooses the newest version. The prepared desktop packages need BC5 and BC7, 8,192-pixel textures, Vulkan 1.3 dynamic rendering, fragment demote and a graphics queue that supports compute. Budget at least 2 GiB for graphics at 1440 × 900 with the full scene. The Mac app uses the Vulkan driver supplied by the local SDK.
+`bay_detail.py` is optional. `texture_pack.py` is also optional for source builds. It converts the globe, Alpine charts and foliage to BC7 with prefiltered mip levels. Repack a layer after changing its raw copy. The packager chooses the newest version. The prepared desktop packages need BC5 and BC7, 8,192-pixel textures, Vulkan 1.3 dynamic rendering, fragment demote and a graphics queue that supports compute. Allow at least 2 GiB for engine graphics allocations, plus driver and desktop overhead, at 1440 × 900 with the full scene. The Mac app uses the Vulkan driver supplied by the local SDK.
 
 `./run.sh` incrementally builds the executable and shaders. During a session, run `cmake --build .build/release --target shaders` and press **F5**. Set `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` when configuring a smaller build directory.
 
@@ -141,13 +202,17 @@ cmake --build .build/release
 ./run.sh --view 7 --size 1920x1080 --bench 5040 --clean
 ```
 
+- `--ground` takes latitude, longitude, height above ground in metres, heading and pitch. Use 0.8–1,000 m for height. Buildings and trees can intersect the camera. `--at` uses altitude above sea level and flight clearance instead.
+- `--date 2019-06-16` selects a solar path and seasonal foliage. Add `--hour 10.743` for local apparent solar time. `--utc 2019-06-16T01:25:13Z` sets the date and starting sun from one UTC timestamp. The scene clock controls movement independently. See [time and weather](tools/weather.md).
+- `--wind 40 6.69` sets wind from 40° true at 6.69 m/s, even across preset changes or when using observations. It controls cloud drift, surface waves and precipitation.
+- `--samples 1` through `--samples 128` average subpixel samples in linear light with the scene frozen at each recorded pose. PNGs default to eight. Raw video keeps temporal history unless a sample count is supplied. Use `--fixed-exposure` with `--exposure SCALE` to compare lighting without automatic metering.
 - `--at` takes decimal latitude, longitude, metres above sea level, clockwise heading from north and pitch up in degrees. `--hour` sets the starting local solar time from 0 to 24. `--time` sets the route clock in seconds. Views 1–4, 8 and 9 loop every 180 seconds. View 6 joins view 1. View 7 stops at 84 seconds.
 - `--still`, `--sequence`, `--raw FILE.bgra` and `--bench` run offscreen. The camera advances by a fixed step for sequences. Frame zero starts at the requested time. `--clean` hides instruments and keeps credits. With FFmpeg and libx264 available, `python3 tools/planet-tour.py` renders `build/Planetary flight.mp4` at 1080p60. `tools/flyover.sh` renders the four original Alpine flights.
-- Add `--poses FILE.csv` to a still, PNG sequence or raw recording to save one row per output frame. Each row records the scene clock, camera position, intrinsics, orientation, sun direction and exposure. Coordinates use the engine's 6,371,000 m spherical Earth. The X axis passes through latitude and longitude zero, Y through 90° east and Z through the North Pole. This is a simulation coordinate system with no survey calibration.
+- Add `--poses FILE.csv` to a still, PNG sequence or raw recording to save one row per output frame. Each row records the scene clock, camera position, intrinsics, orientation, sun direction, exposure settings, weather, solar epoch and frozen sample count. A zero solar epoch denotes the undated path. A zero frozen count denotes continuous rendering or raster MSAA. Coordinates use the engine's 6,371,000 m spherical Earth. The X axis passes through latitude and longitude zero, Y through 90° east and Z through the North Pole. This is a simulation coordinate system with no survey calibration.
 - For pixel `(i, j)` counted from the top left, the nominal ray starts at `eye` and points along `forward + right * ((i + 0.5 - cx) / fx) + down * ((j + 0.5 - cy) / fy)`. Normalize this direction before using distances in metres. Poses describe the central pinhole projection. Antialiasing uses subpixel samples and raw video can blend previous frames.
-- Offscreen runs default to offline mode. The first capture waits up to two seconds for local tiles. Benchmarks start immediately. Use `--wait-tiles SEC` to change the first-frame limit. Subsequent frames continue to load asynchronously. Fix the data and cache contents for comparisons. Tile arrival order can affect intermediate frames.
+- Offscreen tile requests default to offline mode. An explicit `--weather live` can fetch observations unless `--offline` or `--no-stream` is also present. The first capture waits up to two seconds for local tiles. Benchmarks start immediately. Use `--wait-tiles SEC` to change the first-frame limit. Subsequent frames continue to load asynchronously. Fix the data and cache contents for comparisons. Tile arrival order can affect intermediate frames.
 - `--cache DIR` overrides the tile cache. Defaults are `~/Library/Caches/Frog Engine/tiles-v1` on Mac, `%LOCALAPPDATA%\Frog Engine\tiles-v1` on Windows and `$XDG_CACHE_HOME/frog-engine/tiles-v1` or `~/.cache/frog-engine/tiles-v1` on Linux. `--disk-mib 0` disables new writes. `--no-stream` disables all tile reads and requests. Use `--no-detail`, `--no-alps`, `--no-clouds` and `--no-cull` to isolate individual layers.
-- `--no-city`, `--no-trees`, `--no-shadows` and `--no-traffic` isolate the Bay, vegetation, local shadow maps, and moving cars and boats. `--no-cull` disables terrain patch rejection. `--msaa 1|2|4|8` replaces the temporal path with conventional raster samples up to the chosen count and hardware limit.
+- `--no-city` disables urban layers. `--no-vectors` retains the Bay while disabling streamed city pages. `--no-trees`, `--no-waves`, `--no-shadows`, `--no-lightning` and `--no-traffic` isolate other effects. `--no-cull` disables terrain patch rejection. `--msaa 1|2|4|8` replaces the temporal path with conventional raster samples up to the chosen count and hardware limit. On KosmicKrisp a multisample attachment can trigger a device reset. The viewer uses temporal resolve on that driver for counts above one and takes the requested number of spatial samples for offscreen images and video.
 - Window FPS measures submissions for presentation. VSync is on by default. `--no-vsync` requests an alternative present mode. `--retina` requests a high-density drawable. Check the actual size printed at launch.
 - `--bench` uses a fixed 60 Hz camera path after 24 warm-up frames. CPU work excludes fence and swapchain acquisition waits. GPU time uses hardware timestamps when available. Use `--trace FILE.csv` with a benchmark for frame times, position, altitude and terrain uploads. Trace output is written after the measurement. GPU fields are empty when timestamps are unavailable. TRI includes submitted terrain and main-pass objects. MEM counts engine-owned Vulkan allocations, excluding swapchain images, host terrain copies and driver overhead.
 
@@ -162,6 +227,15 @@ python3 tools/flight_report.py .build/flight.csv .build/flight.log
 ```
 
 Open `build/Bay performance.html` alongside `build/San Francisco.mp4` in a browser that supports H.264. The page works offline. Select a chapter to jump to its start, click the graph to inspect the slowest frame under the pointer, or focus it and use the arrow keys to step a frame at a time. Hold Shift to step five seconds. Each column shows median and peak GPU time for the frames it covers. Throughput excludes video encoding. The first timing sample is at 1/60 s. Seeking matches camera time across two runs, so a slow frame in the benchmark need not look different in the film.
+
+### Independent cameras
+
+```sh
+./run.sh --offline --clean --size 1920x1080 --wait-tiles 12 --samples 16 \
+  --cameras tools/examples/views.csv --sequence captures/gallery --poses captures/gallery/poses.csv
+```
+
+Use [the example CSV](tools/examples/views.csv) as a template. Each row selects a pose, vertical field of view, local solar hour, scene time and named weather profile. `msl` uses sea level and `agl` uses terrain. Include a `date` column for all rows, or omit it and optionally use a shared `--date`. To vary the wind independently, append `wind_from_deg,wind_mps` after `date` or `weather`. The bearing gives the direction the wind comes from. For the same wind in all rows use `--wind 40 6.69` instead. Keep camera inputs separate from output files. The renderer writes `frame-000000.png` onward. The camera list supplies the frame count.
 
 ### Checkpoint 3 measurements
 
@@ -181,21 +255,25 @@ With the SDK and dependencies already installed, building the Release `frog` tar
 
 [Geodesy](src/geodesy.cpp) uses double-precision Earth-centred coordinates on a sphere of radius 6,371 km. [Navigation](src/navigation.cpp) supports terrain picking, collision clearance, free movement and a north-up globe. The camera can reach 44,000 km above sea level. [Flight](src/flight.cpp) handles the routes and great-circle moves.
 
-The [renderer](src/gpu.cpp) projects an analytical globe from space. Below 420 km, a camera-relative [terrain mesh](shaders/terrain.vert) blends into the globe with up to eleven nested levels, a reversed depth buffer and one indexed draw for visible patches. [Surface lighting](shaders/terrain.frag) combines imagery, elevation, slope shading and procedurally generated rock grain. The [atmosphere](shaders/atmosphere.glsl) includes a fixed June sun path, day and night, cloud cover and aerial perspective.
+The [renderer](src/gpu.cpp) projects an analytical globe from space. Below 420 km, a camera-relative [terrain mesh](shaders/terrain.vert) blends into the globe with up to eleven nested levels, a reversed depth buffer and one indexed draw for visible patches. [Surface lighting](shaders/terrain.frag) combines imagery, elevation, slope shading and procedurally generated rock grain. The [atmosphere](shaders/atmosphere.glsl) models molecular and aerosol scattering, ozone, volumetric cloud, mist and aerial perspective. The default June sun path can be replaced by a [dated solar track](src/ephemeris.cpp).
 
 [Tile selection](src/tiles.cpp) uses screen footprint, altitude and view direction to request up to 112 Web Mercator tiles at zoom levels 6–13. Two [I/O workers](src/tile_io.cpp) prioritise disk hits and cancel stale requests. Up to 32 decoded or in-flight tiles use a queue with a 12 MiB decoded-pixel limit. The resident cache has 160 slots, 60 MiB each on CPU and GPU. The viewer uploads at most three pairs per frame. Missing or rejected tiles leave a coarser layer visible. The writable disk budget defaults to 1 GiB. See the [tile format and limits](tools/tiles.md).
 
+### Streamed districts and water
+
+[City pages](tools/vector_tiles.md) add footprints, trees, roads, bridges, regional building details and local lights. One quarter of the default writable cache budget is reserved for city pages when enabled. The extra detail in each tour district combines a [regional building model](tools/regions.md), [facade geometry](tools/facades.md), [streets](tools/street_life.md) and [pedestrians](tools/pedestrians.md) with individual landmark models. [Waterfronts](tools/quays.md), bridges and [ferries](tools/ferries.md) follow surveyed and approximate routes. [Ocean waves](tools/ocean.md), [coastal surf](tools/bay_coast.md), rivers and lakes use the same sky and weather as dry land.
+
 ### Bay geometry and vegetation
 
-The reference bake contains 211,025 footprint volumes. The rendered district keeps 184,271 after clipping the border and substituting [landmarks](tools/landmarks.md). One building can have multiple volumes. [District construction](src/district.cpp) assigns each a stable local key and a procedural material recipe. In interactive mode the [picker](src/picking.cpp) intersects landmark triangles, building walls and roofs, then tests terrain occlusion. It omits rooftop machinery, moving vehicles and vegetation. `--orbit` prints the initial intersection and the local feature key when present.
+The reference bake contains 211,025 footprint volumes. The rendered district keeps roughly 184,000 after clipping the border and substituting [landmarks](tools/landmarks.md). One building can have multiple volumes. [District construction](src/district.cpp) assigns each a stable local key and a procedural material recipe. In interactive mode the [picker](src/picking.cpp) intersects landmark triangles, building walls and roofs, then tests terrain occlusion. It omits rooftop machinery, moving vehicles and vegetation. `--orbit` prints the initial intersection and the local feature key when present.
 
-Three charts hold 3,073,137 inferred [tree crowns](tools/landcover.md). The Transit Center roof garden adds 243 more. The whole regional data set fits in memory for this checkpoint. Per frame, [GPU culling](shaders/cull.comp) rejects groups, chooses a level of detail for visible objects and selects shadow casters. A [second compute pass](shaders/compact.comp) packs indices in a stable order for indirect instanced drawing. A finer view can reveal exact outlines, gables, equipment, mullions, blinds and reflections from the skyline. [Moving traffic](tools/traffic.md) and [watercraft](tools/watercraft.md) follow deterministic routes.
+Three charts hold over three million inferred [tree crowns](tools/landcover.md), supplemented by [Bay street trees](tools/bay_trees.md). The Transit Center roof garden adds 243 more. The whole regional data set fits in memory for this checkpoint. Per frame, [GPU culling](shaders/cull.comp) rejects groups, chooses a level of detail for visible objects and selects shadow casters. A [second compute pass](shaders/compact.comp) packs indices in a stable order for indirect instanced drawing. A finer view can reveal exact outlines, gables, equipment, mullions, blinds and reflections from the skyline. [Moving traffic](tools/traffic.md) and [watercraft](tools/watercraft.md) follow deterministic routes.
 
 The default [temporal resolve](shaders/resolve.frag) reprojects history using camera-relative depth, rejects disocclusions and adds local contact shadows. Still images and independent PNG sequence frames resolve eight samples at the requested pose. Interactive and raw video frames reuse prior submissions. Local shadows use a 3,072-pixel map. Bay water samples a reflected scene at 896 × 512. Both use the current lighting.
 
 ### Limits
 
-The world uses a spherical approximation. Polar areas above about 85° use the resident maps. Source dates and survey heights differ. Shadows in the photos, static cloud coverage and coarse coastlines can remain visible. Detail depends on the source resolution and network coverage. The viewer has camera flight and surface clearance. Buildings, street lighting, roads and animated traffic are regional. Elevation, footprints, canopy, photographs and water boundaries have different dates and resolutions. The camera paths are choreographed. Aircraft dynamics, worldwide city streaming, street-level ground truth, live weather and calibrated sensor outputs are future work.
+The world uses a spherical approximation. Polar areas above about 85° use resident maps. Source dates and survey heights differ. Baked shadows, cloud cover and coarse coastlines can remain visible in the imagery. Coverage, altitude, bandwidth and the local cache affect detail. Procedural windows, floors, vegetation, street furniture, traffic and weather are visual estimates. The tour uses a moving camera. Aircraft dynamics, survey-grade geometry and radiometric camera calibration are outside this viewer. Use caution when treating synthetic frames or approximate poses as training labels.
 
 ## Validation
 
@@ -208,8 +286,8 @@ cmake --build .build/release --target interaction_tests
 .build/release/interaction_tests --validation
 ```
 
-The C++ suites exercise world coordinates, navigation, search, tile I/O, residency, the district, object picking, bridge geometry, traffic, watercraft and route clearance. The Python test compares culled and complete terrain renders, toggles layers and checks PNG and raw captures. The optional interaction test needs a desktop session and a Vulkan driver. It drives the actual SDL event loop in a hidden window, checks controls, search and resizing and writes screenshots to `.build/interaction`. Omit `--validation` if the Vulkan validation layer is unavailable. The opt-in `.build/release/tile_io_tests --live` checks a real download, cache repair and offline replay.
+The C++ suites exercise world coordinates, camera gestures, map labels, search editing, display scaling, time and wind controls, tile I/O, residency, the district, object picking, bridge geometry, traffic, watercraft and route clearance. The Python test compares culled and complete terrain renders, toggles layers and checks PNG and raw captures. The optional interaction test needs a desktop session and a Vulkan driver. It drives the actual SDL event loop in a hidden window, checks controls, search and resizing and writes screenshots to `.build/interaction`. Add `--retina` to the interaction test to exercise a high-density drawable and save separate captures under `.build/interaction-retina`. Omit `--validation` if the Vulkan validation layer is unavailable. The opt-in `.build/release/tile_io_tests --live` checks a real download, cache repair and offline replay.
 
 ## Credits
 
-See the [Bay imagery and terrain](tools/bay_surface.md), [buildings](tools/city_buildings.md), [landmarks](tools/landmarks.md), [roads and trees](tools/landcover.md), [procedural foliage](tools/foliage.md), [global maps](tools/planet.md#sources-and-credits), [EOxCloudless and Copernicus](tools/alps.md#source-credits), [Swiss imagery and heights](tools/swiss.md#data-credits), [Mapzen and regional terrain providers](tools/tiles.md#credits) and [Natural Earth](tools/places.md#source) for data provenance and notices. Retain image credits on exports. The packages include a `Credits` directory. [Inter](data/hud-Inter-OFL.txt) supplies the HUD glyphs. Rebuild the atlas with `uv run tools/hud-atlas.py`. The engine code is [MIT licensed](LICENSE).
+See the [OpenFreeMap, OpenMapTiles and OpenStreetMap credits](tools/vector_tiles.md#source-and-attribution), [material photographs](tools/materials.md), [weather sources](tools/weather.md), [Bay imagery and terrain](tools/bay_surface.md), [buildings](tools/city_buildings.md), [landmarks](tools/landmarks.md), [roads and trees](tools/landcover.md), [procedural foliage](tools/foliage.md), [global maps](tools/planet.md#sources-and-credits), [EOxCloudless and Copernicus](tools/alps.md#source-credits), [Swiss imagery and heights](tools/swiss.md#data-credits), [Mapzen and regional terrain providers](tools/tiles.md#credits) and [Natural Earth](tools/places.md#source) for data provenance and notices. Retain image credits on exports. The packages include a `Credits` directory. [Inter](data/hud-Inter-OFL.txt) supplies the HUD glyphs. Rebuild the atlas with `uv run tools/hud-atlas.py`. The engine code is [MIT licensed](LICENSE).

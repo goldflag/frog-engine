@@ -16,6 +16,8 @@ The first run downloads six GeoTIFFs and 1,560 JPEG tiles, about 270 MiB in all.
 
 The flags control terrain downloads. uv may still need to install Python dependencies on its first invocation. Keep the cached sources and generated files out of version control.
 
+The optional [regional SWISSIMAGE blend](swiss.md#match-the-regional-map) adds Swiss orthophotography to the colour map and keeps this terrain. With the blend installed, include the additional SWISSIMAGE © Federal Office of Topography swisstopo credit when distributing views.
+
 ## Raster contract
 
 Both headerless files have 4,096 rows of 4,096 texels each. Rows run north to south and columns west to east. A texel spans 31.25 m.

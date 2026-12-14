@@ -98,9 +98,17 @@ with tempfile.TemporaryDirectory(dir=root / ".build") as scratch:
         ):
             raise RuntimeError("Tree toggle made no visible difference in the park")
         for samples in (1, 2, 4, 8):
-            shot = still("--view", 0, "--time", 113, "--msaa", samples)
-            if len(shot) < 10000:
+            png = temp / f"raster-{samples}.png"
+            record = temp / f"raster-{samples}.csv"
+            info = run(
+                "--view", 0, "--time", 113, "--msaa", samples,
+                "--still", png, "--poses", record,
+            )
+            if png.stat().st_size < 10000:
                 raise RuntimeError(f"Empty {samples}-sample image")
+            expected = samples if "plus temporal resolve" in info else 0
+            if poses(record)[0]["frozen_samples"] != expected:
+                raise RuntimeError(f"Incorrect spatial sampling for --msaa {samples}")
         info = run("--place", "Golden Gate Bridge", "--still", temp / "gate.png")
         if "Golden Gate Bridge" not in info:
             raise RuntimeError("Golden Gate landmark search failed")
@@ -163,6 +171,7 @@ with tempfile.TemporaryDirectory(dir=root / ".build") as scratch:
         "cy_px": 250,
         "width_px": 800,
         "height_px": 500,
+        "frozen_samples": 8,
     }
     if any(abs(origin[k] - v) > 1e-8 for k, v in expected.items()):
         raise RuntimeError("Camera intrinsics or Earth-fixed axes changed")
@@ -205,13 +214,26 @@ with tempfile.TemporaryDirectory(dir=root / ".build") as scratch:
         "--poses",
         camera,
     )
-    if poses(camera) != path:
+    raw_path = poses(camera)
+    if len(raw_path) != len(path) or any(
+        row["frozen_samples"] != 0 or (row | {"frozen_samples": 8}) != reference
+        for row, reference in zip(raw_path, path)
+    ):
         raise RuntimeError("PNG and raw output used different cameras")
     if raw.stat().st_size != 800 * 500 * 4 * 3:
         raise RuntimeError("Raw capture has missing pixels or row padding")
     pixels = raw.read_bytes()
     if pixels[: 800 * 500 * 4] == pixels[-800 * 500 * 4 :]:
         raise RuntimeError("Raw capture camera did not advance")
+    run(
+        "--view", 1, "--raw", raw, "--frames", 3, "--hz", 60, "--samples", 5, "--poses", camera
+    )
+    if poses(camera) != [row | {"frozen_samples": 5} for row in path]:
+        raise RuntimeError("Integrated exposures changed camera or time")
+    integrated = raw.read_bytes()
+    run("--view", 1, "--time", 2 / 60, "--raw", raw, "--frames", 1, "--samples", 5)
+    if integrated[-800 * 500 * 4 :] != raw.read_bytes() or integrated == pixels:
+        raise RuntimeError("A supersampled video frame depends on earlier frames")
     print(
         "Fixed-step PNG and BGRA captures, camera poses and terrain selection passed."
     )

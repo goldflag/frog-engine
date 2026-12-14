@@ -1,0 +1,120 @@
+#version 450
+#include "air_model.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,binding=0) uniform writeonly image2DArray air;
+layout(binding=1) uniform sampler2DArray atmosphere;
+layout(push_constant) uniform Stage { int layer; } stage;
+
+const vec3 groundColor=vec3(.126,.144,.112);
+
+float pathLength(float h,float y,bool ground) {
+    float target=ground ? 0. : skyCeiling;
+    float c=(h-target)*(2.*groundRadius+h+target);
+    float b=(groundRadius+h)*y;
+    float d=sqrt(max(0.,b*b-c));
+    if (ground)
+        return c / max(.00001,d-b);
+    return y<0. ? d-b : -c/max(.00001,d+b);
+}
+float altitude(float h,float mu,float t) {
+    float c=h*(2.*groundRadius+h)+t*(t+2.*mu*(groundRadius+h));
+    return max(.0,c/(groundRadius+sqrt(max(0.,groundRadius*groundRadius+c))));
+}
+// Follow a refracted ray just above the limb. Ground shadow and the
+// visible fraction of the finite solar disc are applied after lookup.
+vec3 directBeam(float h,float mu,float haze) {
+    float reach=pathLength(h,mu,false);
+    vec3 mass=vec3(0.);
+    const int n=64;
+    for(int i=0;i<n;++i) {
+        float u=(float(i)+.5)/float(n);
+        float t=u*u*reach;
+        float height=altitude(h,mu,t);
+        mass+=vec3(exp(-invScale*height),ozoneDensity(height))*u;
+    }
+    mass*=2.*reach/float(n);
+    return solarSpectrum*exp(-rayleigh*mass.x-haze*mass.y-ozone*mass.z);
+}
+vec3 lookupAir(float h,float mu,int layer,int profile) {
+    vec2 uv=airCoordinates(h,mu,layer,vec2(imageSize(air).xy));
+    return textureLod(atmosphere,vec3(uv,float(3*profile+layer)),0.).rgb;
+}
+vec3 sunAt(float h,float mu,int profile) {
+    mu=refracted(h,mu);
+    return dayDisk(h,mu)*lookupAir(h,mu,0,profile);
+}
+// Each direction contributes once to the spherical second order term
+// and again to the cosine-weighted diffuse light on a horizontal receiver.
+// Use the ratio of the return scattering to close the geometric series.
+void scatter(float h,float mu,float haze,int profile,int lane,bool diffuse,
+             out vec3 value,out vec3 response) {
+    float v=(float(lane)+.5)/64.;
+    float y=diffuse ? sqrt(v) : 1.-2.*v;
+    float azimuth=float(lane)*2.39996323;
+    float cosine=y*mu+sqrt(max(0.,(1.-y*y)*(1.-mu*mu)))*cos(azimuth);
+    bool ground=y<horizonCosine(h);
+    float reach=pathLength(h,y,ground);
+    vec3 trans=vec3(1.);
+    value=response=vec3(0.);
+    vec2 phase=diffuse ? airPhase(cosine) : vec2(.25);
+    const int n=24;
+    for(int i=0;i<n;++i) {
+        float u=(float(i)+.5)/float(n);
+        float t=(ground?1.-(1.-u)*(1.-u):u*u)*reach;
+        float dt=2.*(ground?1.-u:u)*reach/float(n);
+        float height=altitude(h,y,t);
+        float solar=((groundRadius+h)*mu+t*cosine)/(groundRadius+height);
+        vec2 density=exp(-height*invScale);
+        vec3 molecule=rayleigh*density.x;
+        float dust=haze*density.y;
+        vec3 loss=molecule+dust+ozone*ozoneDensity(height);
+        vec3 scatter=molecule+albedoMie*dust;
+        vec3 source=(phase.x*molecule+albedoMie*phase.y*dust)*sunAt(height,solar,profile);
+        if(diffuse)
+            source+=scatter*lookupAir(height,solar,1,profile);
+        vec3 filtered=trans*exp(-dt*loss);
+        vec3 optical=(trans-filtered)/max(vec3(.0000001),loss);
+        value+=optical*source;
+        response+=optical*scatter;
+        trans=filtered;
+    }
+    if(ground) {
+        float solar=((groundRadius+h)*mu+reach*cosine)/groundRadius;
+        value+=trans*groundColor*max(0.,solar)*sunAt(.0,solar,profile);
+    }
+}
+shared vec3 illumination[64];
+shared vec3 fraction[64];
+void main() {
+    int profile=int(gl_WorkGroupID.z);
+    int layer=stage.layer;
+    float haze=mix(clearAerosol,humidAerosol,float(profile));
+    vec2 size=vec2(imageSize(air).xy);
+    int z=profile*3+layer;
+    if(layer==0) {
+        ivec2 px=ivec2(gl_GlobalInvocationID.xy);
+        vec2 hm=angleFromCoordinates(vec2(px),size,0);
+        imageStore(air,ivec3(px,z),vec4(directBeam(hm.x,hm.y,haze),1.));
+        return;
+    }
+    ivec2 px=ivec2(gl_WorkGroupID.xy);
+    vec2 hm=angleFromCoordinates(vec2(px),size*.5,layer);
+    int lane=int(gl_LocalInvocationIndex);
+    vec3 sampleLight,ratio;
+    scatter(hm.x,hm.y,haze,profile,lane,layer==2,sampleLight,ratio);
+    illumination[lane]=sampleLight;
+    fraction[lane]=ratio;
+    for(int step=32;step>0;step/=2) {
+        barrier();
+        if(lane<step) {
+            illumination[lane]+=illumination[lane+step];
+            fraction[lane]+=fraction[lane+step];
+        }
+    }
+    if(lane==0) {
+        vec3 value=illumination[0]/64.;
+        if(layer==1)
+            value/=max(1.-fraction[0]/64.,.022);
+        imageStore(air,ivec3(px,z),vec4(value,1.));
+    }
+}

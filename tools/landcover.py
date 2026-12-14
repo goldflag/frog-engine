@@ -74,9 +74,12 @@ def ranges(pixel, tile):
 
 
 def landcover(center, local):
+    return worldcover(*axes(center, 4096), local)
+
+
+def worldcover(lat, lon, local, *, offline=False):
     # ESA WorldCover 2021, 3-degree COGs with deflated 1024 px tiles.
-    lat, lon = axes(center, 4096)
-    result = np.zeros((4096, 4096), np.uint8)
+    result = np.zeros((len(lat), len(lon)), np.uint8)
     for west, xs, px in ranges(((lon + 180) * 12000).astype(int), 36000):
         for north, ys, py in ranges(((90 - lat) * 12000).astype(int), 36000):
             w, s = west * 3 - 180, 87 - north * 3
@@ -91,6 +94,8 @@ def landcover(center, local):
                     if local and (local / file).is_file():
                         data = (local / file).read_bytes()
                     else:
+                        if offline:
+                            raise FileNotFoundError(CACHE / file)
                         header = fetch(url, CACHE / path / "header.tif", (0, 65536))
                         with tifffile.TiffFile(io.BytesIO(header)) as tif:
                             page = tif.pages[0]
@@ -327,18 +332,24 @@ def stroke(atlas, a, b, width):
     sub[:, :, 1][replace] = round(width * 10)
 
 
+def mix32(word):
+    word = (word ^ (word >> 16)) * np.uint32(0x7FEB352D)
+    word = (word ^ (word >> 15)) * np.uint32(0x846CA68B)
+    return word ^ (word >> 16)
+
+
 def crowns(chart, cover, height, network=None):
     # Local maxima in the metre-scale canopy, with a fixed integer priority
     # to break plateaus. A continental seed changes neither tile ownership
     # nor species when a camera returns to the same patch.
     result = []
     for top in range(0, 8192, 512):
-        y0, y1 = max(0, top - 3), min(8192, top + 515)
+        # Five halo cells cover the primary maximum and both passes
+        # over unrepresented forest, including adjacent strip edges.
+        y0, y1 = max(0, top - 5), min(8192, top + 517)
         gy, gx = np.ogrid[y0:y1, :8192]
         rank = (gy.astype("u4") * 8192 + gx.astype("u4")) ^ np.uint32(0x84F926C1)
-        rank = (rank ^ (rank >> 16)) * np.uint32(0x7FEB352D)
-        rank = (rank ^ (rank >> 15)) * np.uint32(0x846CA68B)
-        rank ^= rank >> 16
+        rank = mix32(rank)
         h = height[y0:y1]
         cls = cover[gy // 2, gx // 2]
         score = h.astype("u4") * 65536 + (rank >> 16)
@@ -351,21 +362,51 @@ def crowns(chart, cover, height, network=None):
             & (cls != 80)
             & (cls != 40)
             & (cls != 60)
-            & (gy >= top)
-            & (gy < top + 512)
         )
         if network is not None:
             keep &= network[y0:y1, :, 0] < 122
+        # Keep a second peak only inside a measured, closed forest
+        # where no primary peak lies within two cells. This recovers
+        # growth on slopes and the low shoulders of taller crowns.
+        density = ndimage.uniform_filter((h >= 5).astype("f4"), size=5)
+        gaps = (cls == 10) & (h >= 6) & (density >= 0.64)
+        gaps &= ~ndimage.maximum_filter(keep, size=5)
+        if network is not None:
+            gaps &= network[y0:y1, :, 0] < 122
+        residual = np.where(gaps, score, 0)
+        keep |= gaps & (score == ndimage.maximum_filter(residual, size=5))
+        keep &= (gy >= top) & (gy < top + 512)
         y, x = np.nonzero(keep)
         seed = rank[y, x]
+        density = density[y, x]
         h = h[y, x].astype("u4")
+        spread = np.rint(8.0 * density - 0.6 - 0.16 * np.maximum(0.0, h - 17.0)).clip(0, 7)
         # Subcell jitter decorrelates grid rows while preserving the source
         # cell of each peak. Coordinates are in 3/8 m steps from the NW edge.
         ax = x.astype("u4") * 8 + ((seed >> 27) % 6 + 1)
         az = (y + y0).astype("u4") * 8 + ((seed >> 21) % 6 + 1)
         size = np.minimum(h, 57) * 4 + (seed % 4)
-        conifer = (seed >> 24) < {"bay": 27, "swiss": 199, "fuji": 148}[chart]
-        style = (seed & 0xFFFFFE00) | (conifer.astype("u4") << 8) | size
+        # The selected rank is biased high on every height plateau.
+        # Rehash before assigning species, otherwise broadleaves replace
+        # most of a conifer stand. Nearby trees share some propensity.
+        key = mix32(seed ^ np.uint32(0x54A79F1B))
+        patch = ((y + y0) // 8 * 1024 + x // 8).astype("u4")
+        grove = (mix32(patch ^ np.uint32(0x91523DC9)) >> 24).astype("i4") - 128
+        threshold = {"bay": 27, "swiss": 199, "fuji": 148}[chart]
+        if chart == "bay":
+            # The western parks have far more cypress and pine than most
+            # city blocks. Taper the grove prior toward their boundaries.
+            east = ax.astype("f4") * .375 - 12288.0
+            south = az.astype("f4") * .375 - 12288.0
+            gg = np.maximum(np.abs(east + 4410) - 2300,
+                            np.abs(south - 2494 + .045 * (east + 4410)) - 418)
+            presidio = np.hypot(east + 2960, (south + 495) * 1.22) - 1390
+            parks = np.maximum(np.clip(.72 - gg / 168., 0., 1.),
+                               np.clip(.68 - presidio / 370., 0., 1.))
+            threshold = np.rint(27 + 78 * parks).astype("i4")
+        chance = threshold + grove * np.minimum(threshold, 256 - threshold) // 128
+        conifer = (key & 255) < chance
+        style = (key & 0xFFFF1E00) | (spread.astype("u4") << 13) | (conifer.astype("u4") << 8) | size
         result.append(np.stack([ax | (az << 16), style], axis=1))
     trees = np.concatenate(result)
     # Nearby draws and whole-cluster rejection both use this 192 m grid.

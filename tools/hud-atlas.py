@@ -71,7 +71,7 @@ def build():
     atlas[384:, :128] = encode(logo)
     atlas[384:, 128:256] = 255
     atlas.tofile(ROOT / "data/hud.r8")
-    print("Advances in quarter texels (src/hud.cpp)")
+    print("Advances in quarter texels (src/hud_painter.hpp)")
     for i in range(0, len(advances), 16):
         print("    " + ", ".join(map(str, advances[i:i + 16])) + ",")
 

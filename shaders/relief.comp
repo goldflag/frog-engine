@@ -1,0 +1,83 @@
+#version 450
+#include "pages.glsl"
+#include "relief_grid.glsl"
+
+// One group per row, three consecutive terrain cells per lane. The
+// prefix maximum of h + x*tan(altitude) gives the highest occluding
+// silhouette seen toward the light, including every intervening ridge.
+// Retain its distance for the projected angular size of the solar disc.
+layout(local_size_x=128) in;
+layout(rgba16f,binding=46) uniform writeonly image2DArray relief;
+shared float elevation[384];
+shared vec2 peaks[128];
+
+float reliefHeight(vec2 offset,float pitch) {
+    vec2 angle=angularDelta(groundNormal(offset));
+    vec2 mt=mercatorOffset(angle);
+    // Sample the highest available detail appropriate to this cascade.
+    float target=pageLimit(angle,pitch*.59);
+    float h=0.,remaining=1.;
+    for(int z=min(pageMaxZoom,int(ceil(target)));z>=9 && remaining>.005;--z) {
+        PageSample page;
+        if(!lookup(mt,z,target,page))
+            continue;
+        float level=max(0.,pageElevation(page,page.uv));
+        h+=remaining*page.weight*level;
+        remaining*=1.-page.weight;
+    }
+    // Fade away from missing terrain, without casting a coarse globe
+    // pixel onto a shoreline resolved in the local map.
+    return h;
+}
+vec2 higher(vec2 a,vec2 b) {
+    return a.x>b.x?a:b;
+}
+
+void main() {
+    int lane=int(gl_LocalInvocationID.x);
+    int y=int(gl_WorkGroupID.x);
+    int layer=int(gl_WorkGroupID.y);
+    float pitch=reliefPitch(layer);
+    mat2 axes=reliefAxes();
+    vec2 offset=vec2(.5-192.)-reliefPhase(axes,pitch);
+    vec3 sun=beamDirection();
+    float rise=pitch*clamp(sun.y/max(.015,length(sun.xz)),0.,6.);
+    vec2 top=vec2(-1.e6,0.);
+    int first=3*lane;
+    for(int j=0;j<3;++j){
+        int x=first+j;
+        vec2 world=axes*((vec2(x,y)+offset)*pitch);
+        float h=reliefHeight(world,pitch);
+        // Geometric drop from the tangent plane matters at low sun.
+        h-=.5*frame.world.y*dot(world,world);
+        elevation[x]=h;
+        top=higher(top,vec2(h+rise*float(x),x));
+    }
+    peaks[lane]=top;
+    barrier();
+    for(int stride=1;stride<128;stride*=2){
+        if(lane>=stride)
+            top=higher(top,peaks[lane-stride]);
+        barrier();
+        peaks[lane]=top;
+        barrier();
+    }
+    top=lane>0 ? peaks[lane-1] : vec2(-1.e6,0.);
+    for(int j=0;j<3;++j) {
+        int x=first+j;
+        float h=elevation[x];
+        float obstruction=clamp(top.x-rise*float(x)-h,-600.,9600.);
+        float path=(float(x)-top.y)*pitch;
+        // Estimate the visible hemisphere in both directions across the
+        // valley. Short ribs and long ridges both reduce skylight.
+        vec2 grade=vec2(0.);
+        for(int d=2;d<=128;d*=4) {
+            vec2 probe=vec2(elevation[max(0,x-d)],elevation[min(383,x+d)]);
+            grade=max(grade,(probe-h)/(pitch*float(d)));
+        }
+        vec2 arc=grade*inversesqrt(vec2(1.)+grade*grade);
+        float sky=1.-.36*(arc.x+arc.y);
+        imageStore(relief,ivec3(x,y,4+layer),vec4(obstruction,h,path,sky));
+        top=higher(top,vec2(h+rise*float(x),x));
+    }
+}

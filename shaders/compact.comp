@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "visible.glsl"
+#include "frame.glsl"
 // A second pass puts every bin in stable feature order. The order of atomic
 // appends would otherwise decide which of two coplanar rooftops wins.
 layout(local_size_x = 256) in;
@@ -42,7 +43,7 @@ void main() {
         while (mask != 0u && start < b.capacity) {
             uint i = w * 32u + findLSB(mask);
             uvec2 record =
-                forest ? uvec2(i + selection.firstTree, bits[selection.heights + i]) : uvec2(i, 0u);
+                forest ? uvec2(i + selection.firstTree, bits[selection.heights + i]) : uvec2(i,frame.site.w==4.?bits[selection.heights+selection.treeCount+i]:0u);
             instances[b.start + start++] = record;
             mask &= mask - 1u;
         }

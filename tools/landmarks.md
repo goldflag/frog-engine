@@ -1,6 +1,6 @@
 # San Francisco landmarks
 
-[landmarks.cpp](../src/landmarks.cpp) builds the bridges and eleven architectural models from dimensions and geographic control points. All geometry is generated locally in C++. No network request, mesh download or asset bake is needed for these models.
+[landmarks.cpp](../src/landmarks.cpp) builds the bridges and a collection of architectural models from dimensions and geographic control points. All geometry is generated locally in C++. No network request, mesh download or asset bake is needed for these models.
 
 The [building pack](city_buildings.md) provides the positions, footprint orientations and reported heights. The bridge approaches also follow road positions from [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) via [OpenFreeMap](https://openfreemap.org/). The [Bay surface](bay_surface.md) provides the ground elevations and a check on the alignments. The models share the terrain's east, up, south coordinate frame. Their vertical origins are fixed to the current local height field.
 
@@ -19,6 +19,14 @@ The [building pack](city_buildings.md) provides the positions, footprint orienta
 | Sutro Tower | The operator describes the [tower's height](https://explore.sutrotower.com/tour/design/elevation-and-height), [open truss legs](https://www.sutrotower.com/about) and [striping](https://www.sutrotower.com/faq). |
 | Palace of Fine Arts | The [Society of Architectural Historians](https://sah-archipedia.org/buildings/CA-01-075-0036) describes the octagonal rotunda and column arrangement. |
 | Alcatraz Island | National Park Service references for the [cellhouse](https://home.nps.gov/places/000/alcatraz-cellhouse.htm), [water tower](https://www.nps.gov/places/000/alcatraz-water-tower.htm) and [lighthouse](https://home.nps.gov/places/000/alcatraz-lighthouse.htm). |
+
+For the Pacific coast see [Lands End, the Cliff House and windmills](lands_end.md). The [Bay tree inventory](bay_trees.md) supplies the palms at the Ferry Building. The clock dials use animated hands shared between the scene, reflection and shadow passes. Their time follows the simulated sky.
+
+## San Francisco after dark
+
+From the Embarcadero, look east at the western suspension spans. [The Bay Lights](https://illuminate.org/projects/thebaylights/) and the [lighting reference photographs](https://www.signify.com/global/case-studies/bay-lights) informed the colour, spacing and direction of the lights. Each north-facing suspender carries a separate [ribbon of emitters](../shaders/fixture.vert). The brightness varies across the bridge and over time. Reflections move with the water. Dusk, distance, fog and the viewing angle affect visibility.
+
+The animation is original and plays on the simulated night cycle. It does not reproduce a particular installation sequence or historical schedule. The roadway lamps and beacons have their own fixtures.
 
 ## Scope and verification
 

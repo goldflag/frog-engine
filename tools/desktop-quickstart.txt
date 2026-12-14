@@ -1,4 +1,4 @@
-Frog Engine  /  San Francisco and Earth
+Frog Engine  /  Earth
 
 Extract the complete archive before starting. Keep data and shaders beside the
 executable. Use a desktop GPU with Vulkan 1.3, dynamic rendering, BC5/BC7,
@@ -13,10 +13,18 @@ Linux x64
   libcurl.so.4 with the OpenSSL ABI, libstdc++ and glibc. This build uses glibc
   symbols through 2.35 and libstdc++ symbols through GLIBCXX_3.4.30.
 
-First flight
+Explore the globe
+  Drag to move. Scroll or pinch to zoom, or double-click a point to move closer.
+  Shift + drag rotates and tilts. The compass restores north. Use 2D to look down.
+  Click a place name or the search field. Right-click to copy a point's coordinates,
+  fly closer or enter Ground view. Choose Map to leave a flight or ground view.
+  Time & weather changes sunlight, date, cloud cover, haze, wind and waves.
+  Use Tours to start a flight. J starts the world tour over New York Harbor.
+
+Guided flights
   0      Fly from the Pacific to downtown San Francisco and the Golden Gate.
   Left and right arrows jump between chapters of this flight.
-  5      Return to the globe. Drag to move, scroll to zoom, right-drag to tilt.
+  5      Return to the opening globe.
   6      Descend from space into the Swiss Alps.
   7      Fly across the border to Milan.
   8      See Europe at night.
@@ -25,16 +33,16 @@ First flight
 
 Explore
   F      Find a city, a landmark or decimal coordinates such as 35.361, 138.727.
-         Press Enter for daylight or Shift+Enter to keep the sun in position.
+         Enter flies at daylight or your selected hour. Shift+Enter keeps the sun fixed.
   G      Look down from the current altitude.
   O      Orbit a point. Double-click a building, bridge or the ground while flying.
-  Space  Pause or resume the route.
+  Space  Stop moving on the map or pause and resume a guided flight.
   WASD   Fly freely. Use Q and E for altitude and hold Shift to move faster.
-  H      Show the full controls. Tab hides the instruments.
+  H      Show controls. I shows performance. Tab hides the interface.
   F12    Save a screenshot under captures.
-  Esc    Close the search panel or exit.
+  Esc    Close a panel, stop a trip or exit.
 
-Search runs locally. The viewer streams visible terrain from EOX and AWS.
+Search runs locally. The viewer fetches visible tiles from EOX, AWS and OpenFreeMap.
 Tile requests reveal which map area is being viewed. To use the included
 and previously cached maps only, run frog.exe --offline on Windows or
 ./run.sh --offline on Linux. Use --help for the complete command line.

@@ -1,5 +1,7 @@
 #include "world.hpp"
-#include "bay_flight.hpp"
+#include "ephemeris.hpp"
+#include "moon.hpp"
+#include "world_flight.hpp"
 #include <algorithm>
 #include <stdexcept>
 
@@ -37,6 +39,7 @@ Camera descent(double seconds) {
 }
 } // namespace
 Camera tour(int preset, double seconds) {
+    if (preset>=firstCityView) return worldFlight(preset,seconds).camera;
     auto angle = seconds * (2 * rad), c = std::cos(angle), s = std::sin(angle);
     Camera cam{};
     if (preset == 0)
@@ -99,10 +102,10 @@ Camera tour(int preset, double seconds) {
 Vec3 sunlight(double hour) {
     // June solstice. The sun is fixed in ECEF for a fixed clock, even while
     // dragging across time zones. The clock is referenced to the Alps at 8°E.
-    return tangent({23.44, centerLon - (hour - 12.) * 15., 0}).up;
+    return SolarTrack{}.direction(hour);
 }
 Frame frameOf(const Camera& cam, uint32_t w, uint32_t h, double seconds, double hour, float exposure,
-              int debug) {
+              int debug, const SolarTrack* track) {
     if (!w || !h)
         throw std::invalid_argument("Empty frame");
     auto g = geographic(cam.eye);
@@ -134,14 +137,25 @@ Frame frameOf(const Camera& cam, uint32_t w, uint32_t h, double seconds, double 
             site = candidate;
     if (std::max(std::abs(site.x), std::abs(site.y)) > 42000. || g.alt > 36000.)
         site.w = 0;
-    return {{float(r.x / tx), float(-u.x / ty), float(f.x * a), float(f.x), float(r.y / tx), float(-u.y / ty),
+    const SolarTrack& orbit = track ? *track : SolarTrack{};
+    const double rotation = (orbit.rightAscension - centerLon + (hour - 12.) * 15.) * rad;
+    double inverse = 1. / orbit.distance;
+    // On a level sheet the mirrored scene begins at the horizon. Allocate
+    // its unused sky area to buildings and hills above the current view.
+    // A guard angle at all four edges covers nearby wave perturbations.
+    double horizon = f.y / (ty * std::max(1.e-5,u.y));
+    double top = std::clamp(horizon-.10/ty,-1.-std::clamp(.095/ty,.06,.51),.68);
+    double bottom = 1. + std::clamp(.34/ty,.17,2.35);
+    double mirrorX = 1. / (1. + std::clamp(.123/tx,.055,.54));
+    double mirrorY = 2. / (bottom-top);
+    Frame result{{float(r.x / tx), float(-u.x / ty), float(f.x * a), float(f.x), float(r.y / tx), float(-u.y / ty),
              float(f.y * a), float(f.y), float(r.z / tx), float(-u.z / ty), float(f.z * a), float(f.z), 0, 0,
              float(b), 0},
             pack(p, 0),
             pack(r, tx),
             pack(u, ty),
             pack(f, seconds),
-            pack(basis.local(sunlight(hour)), exposure),
+            pack(basis.local(orbit.direction(hour)), exposure),
             {float(w), float(h), float(mpp), float(nearZ)},
             {extent, float(1 / radius), float(resolution), float(debug)},
             {float(std::cos(lat)), float(std::sin(lat)), float(px), float(py)},
@@ -159,10 +173,88 @@ Frame frameOf(const Camera& cam, uint32_t w, uint32_t h, double seconds, double 
             {},
             {},
             {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {float(inverse),float(inverse*inverse),0.f,1.f},
+            {},
+            {float(mirrorX),float(mirrorY),float(1.-mirrorY*bottom),float(top)},
+            {float(orbit.dayOfYear), track ? 1.f : 0.f, float(orbit.declination), 0.f},
+            {},{},{},{},{},
             cam.eye};
+    // Match the original June solstice sun to the Moon and stars on
+    // 21 June 2021 for undated shots. One scene keeps a rigid sky.
+    placeSky(result, track ? orbit.epoch : 7842., rotation, basis);
+    return result;
 }
 
+static int innerRing(const Frame& frame) {
+    int first = 0;
+    const float threshold = std::max(frame.viewport.z, frame.ocean.y);
+    while (first + 1 < levels && finestStep * (1 << first) <= threshold)
+        ++first;
+    return first;
+}
+
+void surfaceResolution(Frame& frame, bool waves, double seconds) {
+    // Only resolve metre and sub-metre relief at low altitude. The extra
+    // near rings collapse exactly like the outer rings at their LOD limit.
+    auto fade = [](float x) {
+        x = std::clamp(x, 0.f, 1.f);
+        return x * x * (3.f - 2.f * x);
+    };
+    auto& ocean = frame.ocean;
+    ocean.x = waves ? fade((5600.f - frame.eye.y) / 2600.f) * fade((frame.globe.x-.12f)/.15f) : 0.f;
+    ocean.y = std::clamp((frame.eye.y - 14.f) * .014f, 0.f, finestStep * 4);
+    ocean.z = finestStep * (1 << innerRing(frame));
+    ocean.w = float(std::remainder(seconds, 1024.));
+}
+
+namespace {
+void jitterProjection(Frame& f) {
+    for (int col = 0; col < 16; col += 4) {
+        f.viewProj[col] += 2 * f.sampleInfo.x / f.viewport.x * f.viewProj[col + 3];
+        f.viewProj[col + 1] += 2 * f.sampleInfo.y / f.viewport.y * f.viewProj[col + 3];
+    }
+}
+
+// Index in the base-2 radical-inverse sequence, ranked over exactly count
+// values. Partition by successive low bits, flipping alternating partitions.
+// This keeps the centroid at the pixel centre even for odd sample counts.
+uint32_t stratum(uint32_t i, uint32_t count) {
+    uint32_t rank = 0;
+    for (uint32_t mask = 0x55; count > 1; mask >>= 1) {
+        uint32_t evens = (count + 1) / 2;
+        bool odd = (i & 1) != 0;
+        if (odd != bool(mask & 1))
+            rank += odd ? evens : count - evens;
+        count = odd ? count - evens : evens;
+        i >>= 1;
+    }
+    return rank;
+}
+} // namespace
+
 void reproject(Frame& f, const Frame& prev, uint32_t number) {
+    f.cloudHistory = {};
+    if (f.metering.z > 0) {
+        // A frozen exposure has neither camera motion nor a preceding
+        // cloud image. Each sample marches the whole volume independently.
+        uint32_t count = uint32_t(f.metering.z);
+        auto offset = [count](uint32_t i) { return (float(i) + .5f) / float(count) - .5f; };
+        f.sampleInfo = {offset(number), offset(stratum(number, count)), float(number) / float(number + 1),
+                        float(number)};
+        jitterProjection(f);
+        return;
+    }
+
     // A stratified eight-point pattern. X/Y are framebuffer pixels. The
     // previous matrix projects an unjittered ray into the resolved image.
     constexpr int pattern[8][2] = {{1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7}};
@@ -173,11 +265,9 @@ void reproject(Frame& f, const Frame& prev, uint32_t number) {
         dot(xyz(f.forwardTime), xyz(prev.forwardTime)) < .98 || dot(xyz(f.sun), xyz(prev.sun)) < .98 ||
         length(f.camera - prev.camera) > std::max(500., double(f.eye.y) * .22))
         history = 0;
+    f.metering.y = std::min(.125f, std::abs(f.forwardTime.w - prev.forwardTime.w));
     f.sampleInfo = {pattern[k][0] / 16.f, pattern[k][1] / 16.f, history, float(k)};
-    for (int col = 0; col < 16; col += 4) {
-        f.viewProj[col] += 2 * f.sampleInfo.x / f.viewport.x * f.viewProj[col + 3];
-        f.viewProj[col + 1] += 2 * f.sampleInfo.y / f.viewport.y * f.viewProj[col + 3];
-    }
+    jitterProjection(f);
     if (history > 0) {
         auto current = tangent(geographic(f.camera)), last = tangent(geographic(prev.camera));
         auto row = [&](Float4 axis, double scale) {
@@ -187,6 +277,26 @@ void reproject(Frame& f, const Frame& prev, uint32_t number) {
         f.lastX = row(prev.rightTan, 1. / prev.rightTan.w);
         f.lastY = row(prev.upTan, -1. / prev.upTan.w);
         f.lastZ = row(prev.forwardTime, 1.);
+        // A cloud in front of a mountain has a different parallax from the
+        // terrain. Track the parcel at its own distance and undo advection.
+        // A disabled pass also invalidates its image for the next draw.
+        auto active = [](const Frame& v) {
+            return v.stream.w > 0.f && v.eye.y < 28000.f && v.weather.x > 0.f;
+        };
+        if (active(f) && active(prev)) {
+            auto drift = [](const Frame& v) {
+                return Vec3{v.wind.x * double(v.wind.w) + v.advection.x, 0.,
+                            v.wind.y * double(v.wind.w) + v.advection.y};
+            };
+            Vec3 displacement = current.local(f.camera - prev.camera) + drift(prev) - drift(f);
+            double difference = 4. * std::abs(f.weather.x - prev.weather.x) +
+                                4. * std::abs(f.scud.x - prev.scud.x) +
+                                .004 * std::min(f.scud.x, prev.scud.x) * std::abs(f.scud.y - prev.scud.y) +
+                                .005 * std::abs(f.weather.y - prev.weather.y) +
+                                .001 * std::abs(f.weather.z - prev.weather.z) +
+                                .015 * std::abs(f.wind.w - prev.wind.w);
+            f.cloudHistory = pack(displacement, float(1. - smooth(.03, .84, difference)));
+        }
     }
 }
 
@@ -199,9 +309,7 @@ std::vector<Patch> visiblePatches(const Frame& frame, bool cull) {
     const Vec3 x = f * frame.rightTan.w, y = f * frame.upTan.w;
     const std::array<Vec3, 5> planes = {x + r, x - r, y + u, y - u, f};
     const double reach = std::min(800000., 150000. + 1.5 * frame.eye.y);
-    int first = 0;
-    while (first + 1 < levels && finestStep * (1 << first) <= frame.viewport.z)
-        ++first;
+    const int first = innerRing(frame);
     for (int k = first; k < levels; ++k) {
         const double step = finestStep * (1 << k);
         const double x0 = std::floor(frame.grid.x / step) * step - frame.grid.x;
@@ -221,7 +329,7 @@ std::vector<Patch> visiblePatches(const Frame& frame, bool cull) {
                         continue;
                     double farX = std::abs(dx) + half, farZ = std::abs(dz) + half;
                     double far2 = farX * farX + farZ * farZ;
-                    double low = -frame.eye.y - far2 / (radius + std::sqrt(radius * radius - far2));
+                    double low = -14.0 - frame.eye.y - far2 / (radius + std::sqrt(radius * radius - far2));
                     double high = maxRelief - frame.eye.y - near2 / (2 * radius);
                     bool hidden = false;
                     for (Vec3 plane : planes) {

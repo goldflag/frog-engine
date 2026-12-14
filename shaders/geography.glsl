@@ -28,6 +28,20 @@ vec2 angularDelta(vec3 n) {
 vec2 mapUV(vec2 angle) {
     return frame.globe.zw + angle / vec2(TAU, PI);
 }
+// Some high-resolution mosaics use a uniform desaturated fill over the
+// open sea. Require zero relief in both elevation sources and the dark
+// blue signature of the global basemap; never let a fill colour flatten
+// the wave geometry or bleed through the surface shading.
+float deepOcean(vec2 angle, float h) {
+    if (h >= .5)
+        return 0.;
+    vec2 uv = mapUV(angle);
+    float basin = textureLod(earthDEM, uv, 0.).r * 65535.;
+    vec3 deep = textureLod(earthPhoto, uv, 0.).rgb;
+    return (1. - smoothstep(.0, .5, h + basin)) *
+           (1. - smoothstep(.006, .021, deep.r + .5 * deep.g)) *
+           smoothstep(.0004, .003, deep.b - deep.r);
+}
 vec2 chartLocation(vec2 angle) {
     return frame.eye.xz + angle * vec2(frame.grid.z, 1. / frame.world.y);
 }

@@ -25,7 +25,9 @@ size_t checkMesh(const Landmark& m) {
     for (auto& v : m.vertices) {
         require(std::abs(v.x) < 12288 && std::abs(v.z) < 12288 && v.y >= -10 && v.y < 600, "outside chart");
         require(std::isfinite(v.u) && std::isfinite(v.v), "invalid material coordinates");
-        require(v.color < 0x1000000 && (v.material <= 6 || v.material == 8 || v.material == 9),
+        require(v.color < 0x1000000 && (v.material <= 6 || v.material == 8 || v.material == 9 ||
+                                        (v.material >= 33 && v.material <= 35) || v.material == 37 ||
+                                        v.material == 38 || (v.material >= 42 && v.material <= 46)),
                 "invalid material");
         require(std::abs(length({v.nx, v.ny, v.nz}) - 1) < 1.e-5, "non-unit normal");
     }
@@ -160,12 +162,18 @@ void crossingTests(const std::vector<Landmark>& scene) {
 int main() {
     footprintTests();
     auto scene = landmarks();
-    size_t triangles = 0, lights = 0, beacons = 0;
+    size_t triangles = 0, lights = 0, beacons = 0, strips = 0;
     for (auto& m : scene) {
         triangles += checkMesh(m);
         require(!m.name.empty(), "unnamed structure");
         for (const auto& f : m.lights) {
             ++lights;
+            if (f.strip > 0) {
+                require(m.name == "Bay Bridge" && !f.red && !f.wheel && f.strip < 90. &&
+                            f.point.y > 45. && f.point.y + f.strip < 159.,
+                        "misplaced Bay Bridge cable light");
+                ++strips;
+            }
             if (f.red)
                 ++beacons;
             require(std::abs(f.point.x) < 12288 && std::abs(f.point.z) < 12288 && f.point.y > 0 &&
@@ -173,6 +181,7 @@ int main() {
                     "light outside chart");
         }
     }
+    require(strips > 150 && strips < 200, "west crossing light runs");
     require(lights > 600 && beacons > 8, "missing lamp fixtures");
     require(!scene.empty(), "no landmarks");
     silhouetteTests(scene);

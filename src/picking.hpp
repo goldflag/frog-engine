@@ -3,6 +3,12 @@
 #include "landmarks.hpp"
 
 namespace frog {
+struct Sight;
+std::optional<ObjectHit> pickLandmark(const Sight&, Terrain, Vec3 eye, Vec3 ray, float worldSeconds = 0,
+                                       std::optional<double> level = {});
+struct VectorTile;
+std::optional<ObjectHit> pickVectorTile(const VectorTile&, Terrain, Vec3 eye, Vec3 ray);
+
 // A CPU query surface for camera targets. Built only for interactive sessions
 // or an explicit orbit. No device readback or waiting on a submitted frame.
 class CityPicker final : public ObjectLayer {

@@ -1,43 +1,105 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "frame.glsl"
-layout(set = 0, binding = 1) uniform sampler2D sceneColor;
-layout(set = 0, binding = 2) uniform sampler2D sceneDepth;
+#include "local_light.glsl"
+#include "screen_geometry.glsl"
+#include "reflections.glsl"
+layout(set = 0, binding = 5) uniform sampler2D indirectLight;
 layout(set = 0, binding = 3) uniform sampler2D history;
 layout(location = 0) out vec4 outHistory;
 
-float depthAt(vec2 uv) {
-    return frame.viewport.w / (textureLod(sceneDepth, uv, 0.).r + frame.viewport.w / 75000000.);
-}
-vec3 viewPoint(vec2 uv, float z) {
-    return vec3((uv * 2. - 1.) * vec2(frame.rightTan.w, frame.upTan.w), 1.) * z;
-}
-float occlusion(vec2 uv, float z) {
-    if (z > 4200. || frame.site.w == 0. || (frame.site.w == 1. && frame.bay.w == 0.))
-        return 1.;
-    vec2 px = 1. / frame.viewport.xy;
-    vec3 p = viewPoint(uv, z);
-    vec2 ex = vec2(px.x, 0.);
-    vec2 ey = vec2(0., px.y);
-    // Use the less discontinuous one-sided derivatives around silhouettes.
-    vec3 l = viewPoint(uv - ex, depthAt(uv - ex)) - p, r = viewPoint(uv + ex, depthAt(uv + ex)) - p;
-    vec3 t = viewPoint(uv - ey, depthAt(uv - ey)) - p, b = viewPoint(uv + ey, depthAt(uv + ey)) - p;
-    vec3 normal = normalize(cross(abs(t.z) < abs(b.z) ? -t : b, abs(l.z) < abs(r.z) ? -l : r));
-    float angle = 6.2831853 * fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) +
-                                    frame.sampleInfo.w * .618034);
-    vec2 dir = vec2(cos(angle), sin(angle));
-    float radius = clamp(7. * frame.viewport.y / (z * frame.upTan.w), 3., 72.);
-    float total = 0.;
-    for (int i = 0; i < 10; i++) {
-        float f = (float(i) + .65) * .1;
-        vec2 q = uv + round((1.32 + radius * f * f) * dir) * px;
-        vec3 d = viewPoint(q, depthAt(q)) - p;
-        float len = length(d);
-        float cosAngle = dot(normal, d) / max(.0001, len);
-        total += max(0., cosAngle - .07) * (1. - smoothstep(4., 24., len));
-        dir = mat2(-.73737, .67549, -.67549, -.73737) * dir;
+// Weight nearby cells by their image distance and distance to the
+// current receiver plane. A foreground branch must not shade the road.
+vec4 surfaceLight(vec3 p, vec3 normal, float stepM) {
+    vec2 at = (gl_FragCoord.xy - indirectOrigin()) * .25;
+    vec2 base = round(at);
+    vec4 value = vec4(0.);
+    float weights = 0.;
+    for (int i=0; i<9; i++) {
+        vec2 offset = vec2(i%3-1,i/3-1);
+        vec2 cell = clamp(base + offset,vec2(0.),vec2(textureSize(indirectLight,0)-1));
+        vec2 q = indirectUV(cell);
+        vec3 d = viewPoint(q,depthAt(q)) - p;
+        float error = abs(dot(d,normal));
+        float plane = .002 + 1.6*stepM + .00018*p.z;
+        vec2 r = base + offset - at;
+        float weight = max(0.,1.-dot(r,r)*.39);
+        weight *= weight * (1.-smoothstep(plane*.18,plane,error));
+        weight *= 1. - smoothstep(.17 + 15.*stepM, .52 + 68.*stepM, abs(d.z));
+        value += texelFetch(indirectLight,ivec2(cell),0) * weight;
+        weights += weight;
     }
-    return 1. - min(.60, total * .175) * (1. - smoothstep(2100., 4200., z));
+    return value / max(.57,weights);
+}
+
+// The last few pixels cover details thinner than one indirect-light cell.
+float contactOcclusion(vec2 uv, vec3 p, vec3 normal, float stepM) {
+    float angle = frame.sampleInfo.w * .47 + .32;
+    vec2 dir = vec2(cos(angle),sin(angle));
+    float total = 0.;
+    for (int i=0; i<6; ++i) {
+        vec2 q = uv + round(dir * (i%2==0 ? 2.1 : 4.4)) / frame.viewport.xy;
+        vec3 d = viewPoint(q,depthAt(q)) - p;
+        float lengthM = length(d);
+        float contribution = max(.0, dot(normal,d)/max(.0001,lengthM) - .065);
+        total += contribution * (1.-smoothstep(.06+4.*stepM, .32+14.*stepM, lengthM));
+        dir = mat2(.5,.8660254,-.8660254,.5) * dir;
+    }
+    return total * .297;
+}
+
+vec3 localLighting(vec2 uv, float z, float material, vec3 radiance, out float reflected) {
+    reflected = 0.;
+    if (distantSurface(z) || material == skipLocalLight)
+        return radiance;
+    vec3 p = viewPoint(uv,z);
+    float stepM = 2. * z * frame.upTan.w / frame.viewport.y;
+    float confidence;
+    vec3 normal = surfaceNormal(uv,p,stepM,confidence);
+    if (confidence <= .0)
+        return radiance;
+    float noise = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) +
+                        frame.sampleInfo.w * .618034);
+    float phase = fract(3.71 * noise);
+    float estimated = smoothstep(.06, .58, dot(normal, viewAxis(frame.sun.xyz))) * .57;
+    estimated *= 1. - .83 * frame.stream.w * smoothstep(.49,.94,frame.weather.x);
+    vec2 diffuse = vec2(estimated, clamp(sqrt(localY(radiance)*.45), .018, .58));
+    if (material >= .5 && material < 1.)
+        diffuse = mix(diffuse, diffuseTerms(material), 1. - smoothstep(240., 415., z));
+    float sunShadow = 1.;
+    if (z < 185. && frame.world.w == 0.) {
+        if (diffuse.x > .035)
+            sunShadow = contactSun(p,normal,phase);
+        if (material>1.01 || material<0.) {
+            bool road = material>1.;
+            vec3 n = normal;
+            if (road) {
+                vec3 up=viewAxis(vec3(0.,1.,0.));
+                n=normalize(mix(up,normal,.28));
+            }
+            vec4 reflection = reflectionHit(uv,p,n,phase,road);
+            reflected = (road?material-1.:-material) * reflection.a * (1.-smoothstep(85.,185.,z));
+            radiance = mix(radiance, reflection.rgb, reflected);
+        }
+    }
+    vec4 indirect = surfaceLight(p,normal,stepM);
+    float contact = contactOcclusion(uv,p,normal,stepM);
+    float total = max(indirect.a * 1.13, contact) + .21 * min(contact,indirect.a);
+    vec3 bounce = indirect.rgb;
+    float reliability = confidence * surfaceWeight(material) * (1. - smoothstep(1250.,4200.,z)) * (1. - .83*reflected);
+    float loss = reliability * min(.79, total) * (1. - .91*diffuse.x);
+    float shadow = (1.-sunShadow) * diffuse.x * reliability;
+    vec3 result = radiance * clamp(1. - loss - shadow, .15, 1.);
+    if (z < 142.) {
+        // Keep the receiver's hue. Limit very bright donors (direct view
+        // of a lamp, water glints) before compensating for the blocked sky.
+        vec3 tint = clamp(radiance / max(.0005, localY(radiance)), .16, 2.45);
+        vec3 incoming = bounce * (tint * diffuse.y) * .73;
+        float limit = loss * (.00025 + .74 * localY(radiance));
+        incoming *= min(1., limit / max(.00001, localY(incoming)));
+        result += incoming * (1. - smoothstep(64.,142.,z));
+    }
+    return result;
 }
 void main() {
     vec2 px = 1. / frame.viewport.xy;
@@ -46,10 +108,18 @@ void main() {
     // Faded terrain and the background share the same depth for history,
     // regardless of whether a distant patch reached the rasterizer.
     float z = sampleColor.a == 0. ? 75000000. : depthAt(uv);
-    vec3 center = sampleColor.rgb;
-    float ao = occlusion(uv, z);
-    vec4 result = vec4(center * ao, log2(z));
-    if (frame.sampleInfo.z > 0.) {
+    float reflected;
+    vec3 center = localLighting(uv, z, sampleColor.a, sampleColor.rgb, reflected);
+    vec4 result = vec4(center, log2(z));
+    if (frame.metering.z > 0.) {
+        // The only difference between these frames is the sample itself.
+        // Neighbourhood clipping would discard subpixel lamps, railings
+        // and highlights in the water. Integrate in linear light first.
+        if (frame.sampleInfo.z > 0.) {
+            vec3 last = texelFetch(history, ivec2(gl_FragCoord.xy), 0).rgb;
+            result.rgb = mix(last, result.rgb, 1. / (frame.sampleInfo.w + 1.));
+        }
+    } else if (frame.sampleInfo.z > 0.) {
         vec3 p = viewPoint(uv, z);
         vec4 rel = vec4(p.z * frame.forwardTime.xyz + p.x * frame.rightTan.xyz - p.y * frame.upTan.xyz,
                         z < 1.e7 ? 1. : 0.);
@@ -57,7 +127,7 @@ void main() {
         vec2 from = .5 + .5 * old.xy / max(.001, old.z);
         if (old.z > 0. && max(abs(from.x - .5), abs(from.y - .5)) < .5) {
             vec4 prev = textureLod(history, from, 0.);
-            vec3 low = center, high = center;
+            vec3 low = center * (1. - .43 * reflected), high = center * (1. + .72 * reflected);
             for (int k = 0; k < 8; k++) {
                 const vec2 offsets[8] = vec2[](vec2(1, 0), vec2(0, 1), vec2(-1, 0), vec2(0, -1), vec2(1, 1),
                                                vec2(-1, -1), vec2(1, -1), vec2(-1, 1));
@@ -75,9 +145,9 @@ void main() {
             amount *= 1. - .8 * smoothstep(45., 200., moving);
             // Occlusion can darken a shaded wall. It cannot darken the sky
             // exposed when the camera crosses the silhouette of a wall.
-            float aoFloor = mix(.73, 1., smoothstep(1300., 4200., z));
+            float aoFloor = 1. - .17 * stable * surfaceWeight(sampleColor.a) * (1. - smoothstep(1300., 4200., z));
             vec3 oldColor = clamp(prev.rgb, low * aoFloor - .002, high + .002);
-            result.rgb = mix(center * ao, oldColor, min(frame.sampleInfo.z, amount));
+            result.rgb = mix(center, oldColor, min(frame.sampleInfo.z, amount));
         }
     }
     outHistory = result;

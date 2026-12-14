@@ -1,0 +1,34 @@
+#version 450
+#include "cloud_transport.glsl"
+#include "cloud_projection.glsl"
+#include "cirrus.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 44) uniform writeonly image2DArray cloudBuffer;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(cloudBuffer).xy;
+    if (any(greaterThanEqual(px * cloudStride(), size)))
+        return;
+    ivec2 samplePx = min(px * cloudStride() + cloudOffset(), size-1);
+    vec3 ray = cloudRay((vec2(samplePx)+.5) / vec2(size));
+    vec4 color, distances;
+    integrate(px, ray, frame.eye.y, false, color, distances);
+    float crossing = iceVolume(frame.eye.y);
+    if (crossing > 0.) {
+        float distanceM;
+        vec4 ice = crossing * iceLayer(ray,frame.eye.y,true,distanceM);
+        // Composite in depth order in case a tall thunderhead rises
+        // above the camera. Keep the moments premultiplied by opacity.
+        if (color.a > .001 && distances.y < .001 * distanceM * color.a) {
+            float behind = 1. - color.a;
+            color += behind * ice;
+            distances.xyz += vec3(.001 * distanceM * ice.a * behind);
+        } else {
+            color = ice + (1. - ice.a) * color;
+            distances.xyz = vec3(.001 * distanceM * ice.a) + (1. - ice.a) * distances.xyz;
+        }
+    }
+    imageStore(cloudBuffer, ivec3(px,2), color);
+    imageStore(cloudBuffer, ivec3(px,3), distances);
+}

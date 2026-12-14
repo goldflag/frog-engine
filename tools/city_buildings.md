@@ -1,6 +1,6 @@
 # San Francisco Bay buildings
 
-`data/bay.buildings.bin` contains 211,025 building volumes on a 24,576 m square centered at 37.793° N, 122.433° W. The map extends beyond the rendered district so that terrain blending can use the outer margin. A building with setbacks can contribute several volumes. The renderer substitutes custom geometry for twelve volumes, including four on Alcatraz, and draws the major bridges separately. After removing those volumes and clipping the perimeter, the reference chart draws from 184,271 volumes. A visible volume may represent part of one building.
+`data/bay.buildings.bin` contains 211,025 building volumes on a 24,576 m square centered at 37.793° N, 122.433° W. The map extends beyond the rendered district so that terrain blending can use the outer margin. A building with setbacks can contribute several volumes. The renderer substitutes custom geometry for selected volumes, including [the eight Steiner Street buildings and the park station](alamo.md), and draws the major bridges separately. After removing those volumes and clipping the perimeter, the reference chart draws from 184,255 volumes. An optional [residential layer](alamo.md#citywide-housing-data) contributes construction era, material and storey hints. A visible volume may represent part of one building.
 
 ## Data and attribution
 

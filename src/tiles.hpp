@@ -3,7 +3,7 @@
 #include "world.hpp"
 
 namespace frog {
-constexpr int minZoom = 6, maxZoom = 13;
+constexpr int minZoom = 6, maxZoom = 15;
 constexpr int tileWidth = 256, tilePixels = tileWidth * tileWidth;
 constexpr int capacity = 160;
 constexpr int tableSize = 64 * (maxZoom - minZoom + 1);
@@ -14,18 +14,23 @@ struct TileCoord {
     double x, y;
 };
 TileCoord mercator(Geo at, int z);
-std::vector<TileKey> selectTiles(const Camera&, int width, int height, bool local = true);
+std::vector<TileKey> selectTiles(const Camera&, int width, int height, bool hasAlps = true,
+                                 bool hasBay = false);
 int pageIndex(TileKey k);
 
 struct Page {
-    uint32_t x{}, y{}, layer{}, edges{}; // slot + 1 and fade in layer, four neighbour weights in edges
+    uint32_t x{}, y{}, layer{}, edges{}; // layer packs slot + 1, fade and optional per-texel mask
+    static constexpr uint32_t maskFlag = 1u << 16;
+    static constexpr uint32_t depthFlag = 1u << 17;
+    static constexpr uint32_t opticalFlag = 1u << 18;
 };
 using PageTable = std::array<Page, tableSize>;
+void updatePageEdges(std::span<Page,64>, int zoom);
 struct TileStatus {
     TileIoStats io{};
     int resident{}, wanted{}, matched{}, zoom{}, uploads{};
     uint64_t evictions{}, loaded{};
-    bool online{};
+    bool online{}, coastalSurvey{}, opticalDepth{};
 };
 struct TileUpload {
     int index;
@@ -50,18 +55,22 @@ class TileSet final : public HeightLayer {
     uint64_t frame{};
     double rescan{};
     bool dirty{};
+    uint64_t generation{};
     int find(TileKey key) const;
     void rebuild();
     void request();
 
   public:
     TileSet(std::filesystem::path cache, bool online, std::filesystem::path seed, uint64_t diskBudget);
-    void tick(const Camera&, int width, int height, bool hasAlps, double dt, bool immediate = false);
+    void tick(const Camera&, int width, int height, bool hasAlps, double dt, bool immediate = false,
+              bool hasBay = false);
     void submitted() { pending = 0; }
     const PageTable& pages() const { return table; }
     std::span<const TileUpload> uploads() const { return {copies.data(), size_t(pending)}; }
     TileStatus stats() const { return status; }
-    int zoomAt(Geo point) const;
+    uint64_t revision() const override { return generation; }
+    int zoomAt(Geo point) const override;
+    std::optional<Pixel> waterSample(Geo) const override;
     double sample(Geo at, double distance, double base) const override;
 };
 double overviewAltitude(Geo at, bool hasAlps, const TileSet* tiles);

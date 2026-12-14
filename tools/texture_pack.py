@@ -49,6 +49,11 @@ def smaller(pixels, srgb, tables):
     return dest
 
 
+def block_bytes(w, h):
+    # One byte per pixel, stopping at the last complete block row.
+    return sum((w >> i) * (h >> i) for i in range(h.bit_length() - 2))
+
+
 def bake(name, w, h):
     path = DATA / f"{name}.bc7.bin"
     tmp = path.with_suffix(".tmp")
@@ -88,12 +93,24 @@ def main():
         if layer not in LAYERS:
             raise SystemExit(f"Unknown layer {layer}")
         w, h = LAYERS[layer]
+        if layer == "foliage":
+            # The wide atlas adds oblique crown views. A previous square
+            # source or BC7-only install can still be packed or verified.
+            if args.verify:
+                path = DATA / "foliage.bc7.bin"
+                square = block_bytes(w, h)
+            else:
+                path = DATA / "foliage.rgba.bin"
+                square = w * h * 4
+            size = path.stat().st_size
+            if size == 2 * square:
+                w *= 2
+            elif size != square:
+                raise ValueError(f"Invalid foliage size {path}")
         if not args.verify:
             bake(layer, w, h)
         path = DATA / f"{layer}.bc7.bin"
-        if path.stat().st_size != sum(
-            (w >> i) * (h >> i) for i in range(h.bit_length() - 2)
-        ):
+        if path.stat().st_size != block_bytes(w, h):
             raise ValueError(f"Invalid packed image {path}")
         print(f"Checked {path.name}", flush=True)
 

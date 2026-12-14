@@ -94,8 +94,8 @@ def render(folder, view, seconds, speed, start=0, hour=None):
     return name
 
 
-def chapters(folder):
-    output = subprocess.check_output([EXE, "--chapters"], text=True)
+def chapters(folder, view, title):
+    output = subprocess.check_output([EXE, "--view", str(view), "--chapters"], text=True)
     items = []
     for line in output.splitlines():
         time, sep, title = line.partition("\t")
@@ -107,10 +107,14 @@ def chapters(folder):
         or sorted({t for t, _ in items}) != [t for t, _ in items]
     ):
         raise ValueError("Could not read chapter times from the viewer")
-    duration = items[-1][0] + 12
+    # The world route loops at worldFlightSeconds. The open-ended Bay
+    # orbit gets a short closing shot after the last chapter.
+    duration = 268 if view == 15 else items[-1][0] + 12
+    if duration <= items[-1][0]:
+        raise ValueError("Last chapter lies outside the flight")
     with (folder / "chapters").open("w") as info:
         print(";FFMETADATA1", file=info)
-        print("title=San Francisco | Frog Engine", file=info)
+        print(f"title={title} | Frog Engine", file=info)
         for (start, name), (end, _) in zip(items, items[1:] + [(duration, "")]):
             label = "".join("\\" + c if c in "=;#\\" else c for c in name)
             print(
@@ -123,6 +127,9 @@ def chapters(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--world", action="store_true", help="One complete world tour with chapter markers"
+    )
     selection.add_argument(
         "--bay", action="store_true", help="Full Bay flight with chapter markers"
     )
@@ -139,10 +146,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=BUILD, prefix=".planet-tour.") as tmp:
         folder = Path(tmp)
         metadata = []
-        if options.bay:
-            duration = chapters(folder)
-            out = BUILD / "San Francisco.mp4"
-            scenes = [(0, duration, 1)]
+        if options.bay or options.world:
+            view, title = (15, "World Tour") if options.world else (0, "San Francisco")
+            duration = chapters(folder, view, title)
+            out = BUILD / f"{title}.mp4"
+            scenes = [(view, duration, 1)]
             metadata = [
                 "-i",
                 str(folder / "chapters"),

@@ -1,0 +1,92 @@
+#version 450
+#include "pages.glsl"
+#include "district.glsl"
+#include "uplift_grid.glsl"
+
+// Resolve the local terrain once for all the eye, reflection and
+// illumination rays. A six-cell halo covers the upstream fetch and
+// the eddy scale of an individual valley. 192 x 192 active texels.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=1) uniform sampler2D heights;
+layout(rgba16f,binding=46) uniform writeonly image2DArray chart;
+shared float landscape[28*28];
+
+float sampleGround(vec2 offset) {
+    vec2 angle=angularDelta(groundNormal(offset));
+    vec2 p=chartLocation(angle);
+    float alpine=alpsWeight(p);
+    vec2 sf=bayPosition(angle);
+    float bay=bayWeight(sf);
+    float height=0.;
+    if(alpine<1. && bay<1.) {
+        float remaining=1.;
+        if (frame.stream.y>0. && poleFade(angle)>0.) {
+            vec2 mt=mercatorOffset(angle);
+            float lod=pageLimit(angle, .46*upliftPitch());
+            for (int z=min(12,int(ceil(lod)));z>=7 && remaining>.005;--z) {
+                PageSample page;
+                if(!lookup(mt,z,lod,page))continue;
+                float weight=page.weight*poleFade(angle);
+                height+=remaining*weight*max(.0,pageElevation(page,page.uv));
+                remaining*=1.-weight;
+            }
+        }
+        if (remaining>.005) height+=remaining*textureLod(earthDEM,mapUV(angle),0.).r*65535.;
+    }
+    if(alpine>0.) height=mix(height,textureLod(heights,p/frame.world.x+.5,3.).r*65535.,alpine);
+    if(bay>0.) height=mix(height,bayHeight(sf,3.),bay);
+    return height;
+}
+
+float terrain(ivec2 xy) {
+    return landscape[xy.y*28+xy.x];
+}
+void main() {
+    ivec2 px=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 local=ivec2(gl_LocalInvocationID.xy)+6;
+    ivec2 origin=px-local;
+    float side=float(imageSize(chart).x)/2.;
+    vec2 phase=.5-upliftPhase()-.5*side;
+    for(int i=int(gl_LocalInvocationIndex);i<28*28;i+=256) {
+        vec2 cell=vec2(origin+ivec2(i%28,i/28));
+        landscape[i]=sampleGround((cell+phase)*upliftPitch());
+    }
+    barrier();
+    // The windward flank and the crest both condense moisture. Downwind,
+    // air descending into a valley dries out. Broaden the response over
+    // neighbouring spurs instead of tracing every peak in the height map.
+    vec2 wind=frame.wind.xy;
+    float speed=length(wind);
+    vec2 direction=wind/max(1.,speed);
+    float high=0., low=10000., sums=0., near=0., rising=.0, lee=.0, sea=0.;
+    for(int j=-6;j<=6;j+=2) {
+        for(int i=-6;i<=6;i+=2) {
+            ivec2 v=ivec2(i,j);
+            float h=terrain(local+v);
+            vec2 d=vec2(v);
+            float r2=dot(d,d);
+            float u=dot(direction,d)/6.;
+            float radial=max(.0,1.-r2*.018);
+            high=max(high,h*(1.-.008*r2));
+            low=min(low,h);
+            sums+=radial;
+            near+=radial*h;
+            sea+=1.-smoothstep(2.,35.,h);
+            rising+=radial*u*h;
+            lee+=radial*min(u,.0)*max(h-terrain(local),.0);
+        }
+    }
+    float mean=near/max(1.,sums);
+    float up=rising/max(.1,sums);
+    float descent=-lee/max(.1,sums);
+    float maritime=smoothstep(.0,15.,sea);
+    float span=smoothstep(65.,485.,high-low);
+    float relief=.47*mean+.314*high+.216*terrain(local);
+    float force=smoothstep(126.,789.,relief)*span;
+    float flow=clamp(1.+.51*tanh(up/35.)-.54*smoothstep(21.,148.,descent),.28,1.48);
+    float lift=force*mix(.77,flow,smoothstep(.0,9.,speed));
+    float humid=smoothstep(142.,657.,relief)*span*(.75+.25*maritime);
+    float ridge=clamp((high-mean)*.001,.0,1.);
+    float fade=1.-smoothstep(.355,.48,max(abs(float(px.x)+.5-side*.5),abs(float(px.y)+.5-side*.5))/side);
+    imageStore(chart,ivec3(px,6),fade*vec4(lift,humid,mean,ridge));
+}

@@ -1,4 +1,5 @@
 #include "gpu_internal.hpp"
+#include "shop_signs.hpp"
 
 namespace frog {
 uint32_t Gpu::Impl::memoryType(uint32_t mask, VkMemoryPropertyFlags wanted) {
@@ -31,7 +32,7 @@ Buffer Gpu::Impl::buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, bool loca
 void Gpu::Impl::makeView(Image& img, VkFormat fmt) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img.image;
-    vi.viewType = img.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = img.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : img.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange = {fmt == depthFormat || fmt == shadowFormat ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                      : VK_IMAGE_ASPECT_COLOR_BIT,
@@ -39,13 +40,14 @@ void Gpu::Impl::makeView(Image& img, VkFormat fmt) {
     VK_TRY(vkCreateImageView(device, &vi, nullptr, &img.view));
 }
 Image Gpu::Impl::image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t mips,
-                       uint32_t layers, VkSampleCountFlagBits sampleCount) {
+                       uint32_t layers, VkSampleCountFlagBits sampleCount, uint32_t depth) {
     Image img;
     img.mips = mips;
     img.layers = layers;
+    img.depth = depth;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.extent = {w, h, 1};
+    ci.imageType = depth>1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    ci.extent = {w, h, depth};
     ci.format = format;
     ci.mipLevels = mips;
     ci.arrayLayers = layers;
@@ -83,11 +85,41 @@ void Gpu::Impl::destroy(Image& img) {
     img = {};
 }
 
-void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, uint32_t h, VkFormat format) {
+// Level zero can come from a staging buffer or a colour attachment. All
+// other levels are transient, including the previous frame's reflections.
+void Gpu::Impl::filterMips(VkCommandBuffer cmd, const Image& tex, VkExtent2D size, VkImageLayout base,
+                           VkPipelineStageFlags source, VkAccessFlags written) {
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (tex.mips == 1) {
+        barrier(cmd, tex, base, sampled, source, shaderStages, written, VK_ACCESS_SHADER_READ_BIT);
+        return;
+    }
+    barrier(cmd, tex, base, src, source, transfer, written, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(cmd, tex, VK_IMAGE_LAYOUT_UNDEFINED, dst, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, transfer, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 1, tex.mips - 1);
+    for (uint32_t i = 1; i < tex.mips; ++i) {
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, tex.layers};
+        region.srcOffsets[1] = {int(size.width), int(size.height), 1};
+        size = {std::max(1u, size.width / 2), std::max(1u, size.height / 2)};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, tex.layers};
+        region.dstOffsets[1] = {int(size.width), int(size.height), 1};
+        vkCmdBlitImage(cmd, tex.image, src, tex.image, dst, 1, &region, VK_FILTER_LINEAR);
+        barrier(cmd, tex, dst, src, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT, i);
+    }
+    barrier(cmd, tex, src, sampled, transfer, shaderStages, VK_ACCESS_TRANSFER_WRITE_BIT |
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, 0, tex.mips);
+}
+
+void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, uint32_t h, VkFormat format, uint32_t layers) {
     auto& tex = textures[binding - 1];
     bool packed = format == VK_FORMAT_BC7_SRGB_BLOCK || format == VK_FORMAT_BC7_UNORM_BLOCK ||
                   format == VK_FORMAT_BC5_UNORM_BLOCK;
-    uint32_t levels = (binding == 3 || binding == 25) ? 1u
+    uint32_t levels = (binding == 3 || binding == 25 || binding == 51 || binding == 54) ? 1u
                       : packed                        ? std::bit_width(std::min(w, h)) - 2
                                                       : std::bit_width(std::max(w, h));
     VkFormatProperties caps;
@@ -99,26 +131,25 @@ void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, 
     tex =
         image(w, h, format,
               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-              levels);
+              levels,layers);
     Buffer stage = buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     std::memcpy(stage.map, data, bytes);
     VkCommandBuffer cmd = slots.front().cmd;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_TRY(vkBeginCommandBuffer(cmd, &begin));
-    constexpr auto srcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     constexpr auto dstLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     barrier(cmd, tex, VK_IMAGE_LAYOUT_UNDEFINED, dstLayout, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, transfer, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, 0, levels);
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0, packed ? levels : 1);
     if (packed) {
         std::vector<VkBufferImageCopy> copies(levels);
         size_t offset = 0;
         for (uint32_t i = 0; i < levels; i++) {
             copies[i].bufferOffset = offset;
-            copies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+            copies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, layers};
             copies[i].imageExtent = {w >> i, h >> i, 1};
-            offset += size_t(w >> i) * (h >> i);
+            offset += size_t(w >> i) * (h >> i) * layers;
         }
         ensure(offset == bytes, "Incorrect compressed texture size");
         vkCmdCopyBufferToImage(cmd, stage.buffer, tex.image, dstLayout, levels, copies.data());
@@ -126,26 +157,10 @@ void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, 
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0, levels);
     } else {
         VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
         copy.imageExtent = {w, h, 1};
         vkCmdCopyBufferToImage(cmd, stage.buffer, tex.image, dstLayout, 1, &copy);
-        for (uint32_t i = 0; i < levels; ++i) {
-            barrier(cmd, tex, dstLayout, srcLayout, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT, i);
-            if (i + 1 < levels) {
-                VkImageBlit region{};
-                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
-                region.srcOffsets[1] = {int(w), int(h), 1};
-                w = std::max(1u, w / 2);
-                h = std::max(1u, h / 2);
-                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i + 1, 0, 1};
-                region.dstOffsets[1] = {int(w), int(h), 1};
-                vkCmdBlitImage(cmd, tex.image, srcLayout, tex.image, dstLayout, 1, &region, VK_FILTER_LINEAR);
-            }
-        }
-        barrier(cmd, tex, srcLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, transfer, shaderStages,
-                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, 0,
-                levels);
+        filterMips(cmd, tex, {w, h}, dstLayout, transfer, VK_ACCESS_TRANSFER_WRITE_BIT);
     }
     VK_TRY(vkEndCommandBuffer(cmd));
     VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -161,10 +176,12 @@ void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, 
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (binding >= 6 && binding <= 8)
         sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    if (binding == 11)
+    if (binding == 11 || binding==37)
         sampler.addressModeU = sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (binding==11)
+        sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.maxLod = float(levels - 1);
-    if (anisotropic && (binding == 2 || binding == 5 || binding == 14 || binding == 15)) {
+    if (anisotropic && (binding == 2 || binding == 5 || binding == 14 || binding == 15 || binding==37)) {
         sampler.anisotropyEnable = true;
         sampler.maxAnisotropy = std::min(8.f, properties.limits.maxSamplerAnisotropy);
     }
@@ -181,12 +198,17 @@ void Gpu::Impl::loadColor(const fs::path& assets, const std::string& name, int b
     // A locally rebuilt raw map takes priority over a stale compressed copy.
     if (compressed && fs::exists(bc7) &&
         (!fs::exists(rgba) || fs::last_write_time(bc7) >= fs::last_write_time(rgba))) {
+        // The wide foliage pack adds four oblique views to each crown.
+        if (linearData && fs::file_size(bc7) == mipBytes(2 * w, h))
+            w *= 2;
         auto pixels = readFile(bc7, mipBytes(w, h));
         upload(binding, pixels.data(), pixels.size(), w, h,
                linearData ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_BC7_SRGB_BLOCK);
     } else {
         ensure(fs::exists(rgba), fs::exists(bc7) ? "This map pack needs a GPU with BC texture support."
                                                  : "Missing " + rgba.string());
+        if (linearData && fs::file_size(rgba) == size_t(2 * w) * h * 4)
+            w *= 2;
         auto pixels = readFile(rgba, size_t(w) * h * 4);
         upload(binding, pixels.data(), pixels.size(), w, h,
                linearData ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB);
@@ -198,6 +220,40 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     upload(6, terrain.planet.data(), terrain.planet.size_bytes(), demWidth, demWidth / 2,
            VK_FORMAT_R16_UNORM);
     loadColor(assets, "planet", 7, planetWidth, planetWidth / 2);
+    // Adjacent pairs of sRGB colour/roughness and
+    // linear tangent-space normals. A one-pixel fallback preserves the
+    // procedural material path with small or uncompressed-only packs.
+    auto scans = assets / "surface.bc7.bin";
+    if (compressed && fs::exists(scans)) {
+        const auto bytes = mipBytes(1024, 1024);
+        unsigned layers = fs::file_size(scans) == 16 * bytes ? 16 : 32;
+        auto pixels = readFile(scans, layers * bytes);
+        upload(37, pixels.data(), pixels.size(), 1024, 1024, VK_FORMAT_BC7_UNORM_BLOCK, layers);
+    } else {
+        std::array<uint32_t, 2> neutral{};
+        upload(37, neutral.data(), sizeof(neutral), 1, 1, VK_FORMAT_R8G8B8A8_UNORM, 2);
+    }
+    // Inward-facing HDR hemispheres for nearby shop windows. Both the
+    // baked Bay and streamed cities retain procedural rooms without BC7.
+    auto rooms = assets / "rooms.bc7.bin";
+    if (compressed && fs::exists(rooms)) {
+        constexpr unsigned layers = 36;
+        auto pixels = readFile(rooms, layers * mipBytes(1024, 512));
+        upload(56, pixels.data(), pixels.size(), 1024, 512, VK_FORMAT_BC7_UNORM_BLOCK, layers);
+    } else {
+        std::array<uint32_t, 2> empty{};
+        upload(56, empty.data(), sizeof(empty), 1, 1, VK_FORMAT_R8G8B8A8_UNORM, 2);
+    }
+    // Annual reflectance and depth, then four seasonal residuals. The
+    // shader falls back to the basemap when no measured chart is present.
+    auto water = assets / "ocean.bc7.bin";
+    if (compressed && fs::exists(water)) {
+        auto pixels = readFile(water, 2 * mipBytes(4096, 2048));
+        upload(57, pixels.data(), pixels.size(), 4096, 2048, VK_FORMAT_BC7_UNORM_BLOCK, 2);
+    } else {
+        std::array<uint32_t, 2> empty{};
+        upload(57, empty.data(), sizeof(empty), 1, 1, VK_FORMAT_R8G8B8A8_UNORM, 2);
+    }
     {
         auto cloud = readFile(assets / "planet.clouds.bin", demWidth * demWidth / 2);
         upload(8, cloud.data(), cloud.size(), demWidth, demWidth / 2, VK_FORMAT_R8_UNORM);
@@ -225,6 +281,13 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
         upload(4, detail.data(), detail.size_bytes(), resolution, resolution, VK_FORMAT_R16_UNORM);
         loadColor(assets, "swiss", 5, resolution, resolution);
     }
+    if (fs::exists(assets / "sky.rgba.bin")) {
+        auto sky = readFile(assets / "sky.rgba.bin", 1024 * 1024 * 4);
+        upload(54, sky.data(), sky.size(), 1024, 1024, VK_FORMAT_R8G8B8A8_UNORM);
+    } else {
+        constexpr uint32_t empty = 0;
+        upload(54, &empty, sizeof(empty), 1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+    }
     auto font = readFile(assets / "hud.r8", hudAtlasWidth * hudAtlasHeight);
     upload(3, font.data(), font.size(), hudAtlasWidth, hudAtlasHeight, VK_FORMAT_R8_UNORM);
     {
@@ -236,7 +299,14 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     index = buffer(indices.size() * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     std::memcpy(index.map, indices.data(), indices.size() * sizeof(uint16_t));
 
+    if (!terrain.bay.empty())
+        bayStreets.load(assets / "bay.streets.bin");
     prepareDistrict(terrain, assets);
+    prepareCities();
+    signTable = buffer(sizeof(shopSigns), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    std::memcpy(signTable.map, &shopSigns, sizeof(shopSigns));
+    textures[41] = image(vaporSide,vaporSide,VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT,1,1,VK_SAMPLE_COUNT_1_BIT,vaporSide);
     if (forests)
         loadColor(assets, "foliage", 28, 2048, 2048);
     constexpr auto imageType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -254,23 +324,32 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
             b.pImmutableSamplers = &samplers[shadowBinding - 1];
         // Share the two city samplers. MoltenVK exposes sixteen fragment
         // samplers even though it supports many more sampled images.
-        if (i == 0 || i == 12 || i == 32)
+        if (i == 0 || i == 12 || i == 32 || i==34 || i==50)
             b.descriptorType = uboType;
-        else if ((i >= objectsBinding && i <= indirectBinding) || i == 30)
+        else if ((i >= objectsBinding && i <= indirectBinding) || i == 30 || i==35 || i==36 || i==39)
             b.descriptorType = storageType;
-        else if ((i >= 13 && i <= 17) || i == 25 || i == 29 || i == 31)
+        else if ((i >= 13 && i <= 17) || i == 25 || i == 29 || i == 31 || i==33 || i==37 || i==40 || i==42 || i==45 || i==47 || i==48 || i==49 || i>=51)
             b.descriptorType = textureType;
-        else if (i == 26 || i == 27)
+        else if (i == 26 || i == 27 || i == 41)
             b.descriptorType = samplerType;
+        else if (i == 38 || i==43 || i==44 || i==46)
+            b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         else
             b.descriptorType = imageType;
-        b.stageFlags = b.descriptorType == storageType ? 0 : VK_SHADER_STAGE_FRAGMENT_BIT;
-        if (i == 0 || i == 1 || i == 4 || i == 6 || i == 9 || i == 12 || i == 13 || i == 26)
+        b.stageFlags = b.descriptorType == storageType && i<35 ? 0 : VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (i == 0 || i == 1 || i == 4 || i == 6 || i == 9 || i == 12 || i == 13 || i == 26 || i==34)
             b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-        if (i >= 20 && i <= 23)
+        if (i==2 || i==5 || i==7 || i==10 || i==14 || i==16 || i==17 || i==30 || i==33 || i==35 || (i >= 20 && i <= 23))
             b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
-        if (i == 19 || i == 20 || i == 23 || i == 24 || i == 30)
+        if (i == 10 || i == 19 || i == 20 || i == 23 || i == 24 || i == 30 || i == 33)
             b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+        if(i==7 || i==11 || i==41 || i==42 || i==48 || i==52)b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+        if (i == 38 || i == 39 || i==43 || i==44 || i==46 || i==49)
+            b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        if (i == 53)
+            b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (i == 40 || i == 41 || i == 51 || i == 52 || i == 55)
+            b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
     }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = descriptorCount;
@@ -283,28 +362,57 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     pi.pPushConstantRanges = &range;
     pi.pushConstantRangeCount = 1;
     VK_TRY(vkCreatePipelineLayout(device, &pi, nullptr, &pipelineLayout));
-    VkDescriptorPoolSize sizes[] = {{uboType, 4 * inFlight},
-                                    {imageType, 17 * inFlight},
-                                    {storageType, 7 * inFlight},
-                                    {textureType, 8 * inFlight},
-                                    {samplerType, 2 * inFlight}};
+    VkDescriptorPoolSize sizes[] = {{uboType, 6 * inFlight},
+                                    {imageType, 22 * inFlight + 1},
+                                    {storageType, 10 * inFlight},
+                                    {textureType, 23 * inFlight},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * inFlight + 1},
+                                    {samplerType, 3 * inFlight}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 2 * inFlight;
+    dpi.maxSets = 2 * inFlight + 1;
     dpi.poolSizeCount = uint32_t(std::size(sizes));
     dpi.pPoolSizes = sizes;
     VK_TRY(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptors));
     for (auto& s : slots) {
         s.uniforms = buffer(sizeof(Frame), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        uint32_t side = hasCity || table.maxTrees ? shadowSize : 1;
+        s.lightning = buffer(maxLightningSegments * sizeof(LightningSegment),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        s.spectrum = buffer(oceanSide * oceanSide * oceanBands * sizeof(Float4),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        s.sea = image(oceanSide, oceanSide, VK_FORMAT_R16G16B16A16_SFLOAT,
+                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 1, 2 * oceanBands);
+        uint32_t side = hasCity || cities || table.maxTrees ? shadowSize : 1;
         s.shadow = image(side, side, shadowFormat,
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        auto mirror = hasCity ? mirrorExtent : VkExtent2D{1, 1};
-        s.reflection = image(mirror.width, mirror.height, mirrorFormat,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        if (hasCity)
+        auto mirror = (hasCity || cities) ? mirrorExtent : VkExtent2D{1, 1};
+        VkFormatProperties support;
+        vkGetPhysicalDeviceFormatProperties(physical, mirrorFormat, &support);
+        constexpr auto required = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        bool filtered = mirror.width > 1 && (support.optimalTilingFeatures & required) == required;
+        VkImageUsageFlags flags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (filtered)
+            flags |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        s.reflection = image(mirror.width, mirror.height, mirrorFormat, flags, filtered ? 6 : 1);
+        // Rendering attaches a single level. The sampled view includes the entire chain.
+        if (filtered) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = s.reflection.image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.format = mirrorFormat;
+            view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VK_TRY(vkCreateImageView(device, &view, nullptr, &s.mirrorTarget));
+        }
+        if (hasCity || cities)
             s.mirrorDepth =
                 image(mirror.width, mirror.height, depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-        auto outSize = sizeof(Commands) + size_t(table.capacity) * 8;
+        // Bound the output even for a pathological page full of one mesh bin.
+        // Every building can select main, shadow and roof kits. Every crown can
+        // occupy one of three detail lists and the depth list.
+        constexpr uint32_t buildings=buildingSlots,trees=citySlots*maxVectorTrees;
+        auto surveyed=table.draws[farTree].capacity+table.draws[farTree+1].capacity+
+                      table.draws[farTree+2].capacity+table.draws[passBatches+farTree].capacity;
+        uint32_t cityEntries=5*buildings+std::max(4*trees,surveyed);
+        auto outSize = sizeof(Commands) + size_t(std::max(table.capacity,cities?cityEntries:0u))*8;
         ensure(outSize <= properties.limits.maxStorageBufferRange,
                "District exceeds device instance buffer limit");
         s.output = buffer(outSize,
@@ -313,14 +421,17 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                           true);
         s.counters = buffer(sizeof(Commands), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        auto scratch = sizeof(uint32_t) * std::max(1u, table.maskWords + table.maxTrees);
+        auto crowns=std::max(trees,table.maxTrees);
+        auto cityScratch=buildings+crowns+26*((buildings+31)/32)+4*((crowns+31)/32);
+        auto scratch = sizeof(uint32_t) * std::max(cities?cityScratch:1u, table.maskWords + table.maxTrees);
         ensure(scratch <= properties.limits.maxStorageBufferRange, "Visibility bitset exceeds device limit");
         s.visibility =
             buffer(scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-        if (traffic)
+        s.streetLighting=buffer(sizeof(StreetLightGrid), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (!models.empty())
             s.vehicles = buffer(vehicleLimit * sizeof(Vehicle), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        s.pages = buffer(sizeof(PageTable), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        std::memset(s.pages.map, 0, sizeof(PageTable));
+        s.pages = buffer(pageUniformBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        std::memset(s.pages.map, 0, pageUniformBytes);
         if (streaming)
             s.staging = buffer(uploadLimit * tileBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         s.patch = buffer(maxPatches * sizeof(Patch), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -331,12 +442,19 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
         ai.pSetLayouts = &layout;
         VK_TRY(vkAllocateDescriptorSets(device, &ai, &s.bindings));
         VkDescriptorBufferInfo bi{s.uniforms.buffer, 0, sizeof(Frame)};
-        VkDescriptorBufferInfo pageInfo{s.pages.buffer, 0, sizeof(PageTable)};
+        VkDescriptorBufferInfo pageInfo{s.pages.buffer, 0, pageUniformBytes};
         VkDescriptorBufferInfo aerialInfo{atlasIndex.buffer, 0, atlasIndexBytes};
+        VkDescriptorBufferInfo mapInfo{s.cityMap.buffer,0,sizeof(CityMap)};
+        VkDescriptorBufferInfo lightInfo{s.streetLighting.buffer, 0, sizeof(StreetLightGrid)};
+        VkDescriptorBufferInfo surfaceInfo{citySurface.buffer,0,VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo spectralInfo{s.spectrum.buffer,0,VK_WHOLE_SIZE};
         VkDescriptorImageInfo images[descriptorCount - 1]{};
         VkDescriptorBufferInfo buffers[descriptorCount - objectsBinding]{};
         VkWriteDescriptorSet write[descriptorCount]{};
-        for (unsigned i = 0; i < descriptorCount; ++i) {
+        // Weather allocates the view-dependent bindings 44 through 49
+        // separately, including when the window is resized.
+        constexpr unsigned fixedBindings = 44;
+        for (unsigned i = 0; i < fixedBindings; ++i) {
             write[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write[i].dstSet = s.bindings;
             write[i].dstBinding = i;
@@ -346,6 +464,22 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
                 write[i].pBufferInfo = &bi;
             else if (i == 12)
                 write[i].pBufferInfo = &pageInfo;
+            else if(i==34) write[i].pBufferInfo=&mapInfo;
+            else if(i==35) write[i].pBufferInfo=&surfaceInfo;
+            else if(i==36) write[i].pBufferInfo=&lightInfo;
+            else if(i==39) write[i].pBufferInfo=&spectralInfo;
+            else if(i==43) {
+                images[i-1] = {VK_NULL_HANDLE, textures[41].view, VK_IMAGE_LAYOUT_GENERAL};
+                write[i].pImageInfo = &images[i-1];
+            }
+            else if(i==38 || i==40) {
+                images[i-1] = {VK_NULL_HANDLE,s.sea.view,
+                               i==38 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                write[i].pImageInfo = &images[i-1];
+            } else if(i==41) {
+                images[i-1].sampler = samplers[10];
+                write[i].pImageInfo = &images[i-1];
+            }
             else if (i == 32)
                 write[i].pBufferInfo = &aerialInfo;
             else if ((i >= objectsBinding && i <= indirectBinding) || i == 30) {
@@ -381,8 +515,28 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
                 write[i].pImageInfo = &images[i - 1];
             }
         }
-        vkUpdateDescriptorSets(device, descriptorCount, write, 0, nullptr);
+        VkDescriptorBufferInfo signs{signTable.buffer, 0, sizeof(shopSigns)};
+        auto& signWrite = write[fixedBindings];
+        signWrite = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        signWrite.dstSet = s.bindings;
+        signWrite.dstBinding = 50;
+        signWrite.descriptorCount = 1;
+        signWrite.descriptorType = uboType;
+        signWrite.pBufferInfo = &signs;
+        for (unsigned i = 51; i < descriptorCount; ++i) {
+            auto& image = images[i - 1];
+            image = {VK_NULL_HANDLE, textures[i - 1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            auto& entry = write[fixedBindings + 1 + (i - 51)];
+            entry = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            entry.dstSet = s.bindings;
+            entry.dstBinding = i;
+            entry.descriptorCount = 1;
+            entry.descriptorType = textureType;
+            entry.pImageInfo = &image;
+        }
+        vkUpdateDescriptorSets(device, fixedBindings + 1 + (descriptorCount - 51), write, 0, nullptr);
     }
+    makeAtmosphereTables();
     if (temporal)
         initTemporal();
 }
@@ -430,12 +584,12 @@ void Gpu::Impl::stream(Slot& s, const TileSet* tiles) {
     atlasReady = true;
 }
 
-Buffer Gpu::Impl::staticBuffer(const void* data, size_t bytes, VkBufferUsageFlags usage) {
+Buffer Gpu::Impl::staticBuffer(const void* data, size_t bytes, VkBufferUsageFlags usage,size_t extra) {
     if (!bytes)
-        return buffer(16, usage);
+        return buffer(std::max(size_t(16),extra), usage|VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
     // Keep immutable geometry in device-local memory even on a discrete
     // GPU. Only the startup transfer ever traverses the host interconnect.
-    Buffer dst = buffer(bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    Buffer dst = buffer(bytes+extra, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     Buffer stage = buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     std::memcpy(stage.map, data, bytes);
     VkCommandBuffer cmd = slots.front().cmd;

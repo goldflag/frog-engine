@@ -1,0 +1,48 @@
+#version 450
+#include "cloud_transport.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "sky_cones.glsl"
+
+// A cloud both blocks the sun and returns some of that energy to
+// the diffuse sky. Approximate the downwelling flux over a hemisphere
+// with the sun columns around each receiver. The compact kernel covers
+// the forward lobe. The broad one picks up neighbouring sunlit banks.
+void diffuseColumn(ivec2 pixel,int side) {
+    ivec2 p=pixel*2;
+    vec3 sun=beamDirection();
+    float forward=0., broad=0.;
+    float mu=max(sun.y,.22);
+    float height=clamp(frame.weather.y+.22*frame.weather.z,440.,4000.);
+    float footprint=height*float(side)/lightMapSpan;
+    vec2 intercept=sun.xz*(footprint/mu);
+    for(int i=0;i<19;++i) {
+        float phase=float(i)*2.39996323;
+        vec2 ray=vec2(cos(phase),sin(phase));
+        float c=(float(i)+.5)/19.;
+        vec2 toward=ray*footprint*sqrt(c/(1.08-c));
+        ivec2 a=clamp(p+ivec2(round(.19*toward)),ivec2(0),ivec2(side-1));
+        ivec2 b=clamp(p+ivec2(round(toward-intercept)),ivec2(0),ivec2(side-1));
+        forward+=1.-imageLoad(cloudLight,ivec3(a,0)).x;
+        broad+=1.-imageLoad(cloudLight,ivec3(b,0)).x;
+    }
+    vec2 coverage=vec2(forward,broad)/19.;
+    float bright=1.-smoothstep(.58,.96,frame.weather.x);
+    float flux=dot(coverage,vec2(.081,.112))*bright;
+    vec3 energy=beamLight(height*.001)*vec3(.86,.953,1.025)*max(.0,sun.y);
+    imageStore(cloudLight,ivec3(pixel+ivec2(side/2,0),6),vec4(energy*flux,coverage.y));
+}
+
+// A separate hemisphere at the waterline covers off-screen reflections.
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int side = imageSize(cloudLight).x;
+    if(px.x<side/2) diffuseColumn(px,side);
+    vec2 p = (vec2(px)+.5)/float(side);
+    float azimuth = (p.x-.5)*TAU;
+    float elevation = p.y * PI;
+    vec3 ray = vec3(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation));
+    vec4 color, distances;
+    integrate(px,ray,0.,true,color,distances);
+    filterCones(px, side, 1, color);
+}

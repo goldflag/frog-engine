@@ -1,0 +1,124 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sea_grid.glsl"
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 39, std430) buffer Spectrum {
+    vec4 data[];
+} waves;
+layout(push_constant) uniform Axis {
+    uint column;
+} pass;
+
+vec2 multiply(vec2 a, vec2 b) {
+    return a.x * b + a.y * vec2(-b.y, b.x);
+}
+uint hashBits(uint x) {
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+// Unit power circular Gaussian. The seed is a signed frequency index. Only
+// its amplitude and phase change with weather; no random resets during gusts.
+vec2 gaussian(ivec2 n, int band) {
+    uint id = uint(n.x + 128 + (n.y + 128) * 256 + band * 65536);
+    float phi = float(hashBits(id * 2u + 1u)) * (TAU / 4294967296.);
+    float u = (float(hashBits(id * 2u)) + .5) / 4294967296.;
+    return sqrt(-log(u)) * vec2(cos(phi), sin(phi));
+}
+
+vec4 spectrum(ivec2 coord, int band) {
+    ivec2 n = (coord + 128) % 256 - 128;
+    float cycles = length(vec2(n));
+    if (cycles < .5 || cycles >= 110. || ((band == 1 || band == 2) && cycles <= 8.))
+        return vec4(0.);
+    vec2 d = vec2(n) / cycles;
+    float dk = TAU / seaPeriods()[band];
+    float k = cycles * dk;
+    float speed = length(frame.wind.xy);
+    vec2 wind = frame.wind.xy / max(.1, speed);
+    if (band == 3)
+        wind = (swellGrid * wind) / swellRate;
+    // A directional Phillips spectrum integrated over each k-space cell.
+    // Limit the longest wind waves to finite fetch and blend the energy
+    // across the narrow overlap between adjacent frequency bands.
+    float lengthScale = 1.55 + .073 * speed * speed;
+    lengthScale *= inversesqrt(1. + lengthScale * lengthScale / 2025.);
+    float power = .00034 * (.16 + .84 * min(1.25, speed / 9.));
+    power *= 1. - smoothstep(66., 110., cycles);
+    if (band == 1 || band == 2) {
+        power *= smoothstep(8.15, 13.55, cycles);
+    } else {
+        // Split variance (not amplitude) at identical physical wavelengths.
+        // The cut-off precedes the oblique patch's antialias taper.
+        float crossSea = .53 * (1. - smoothstep(156., 238., cycles * oceanRepeats[band]));
+        power *= band == 3 ? crossSea : 1. - crossSea;
+    }
+    float kl = k * lengthScale;
+    float amp = sqrt(power) * dk * exp(-.5 / (kl * kl)) / (k * k);
+    float align = dot(wind, d);
+    // Frequency-dependent spreading (Mitsuyasu / Goda). Deep-water
+    // frequency scales with sqrt(k). Concentrate energy near the wind
+    // sea peak and allow a longer, more ordered swell at large fetch.
+    float ratio2 = max(.001,kl / .894427);
+    float focus = mix(10.,17.,smoothstep(5.,32.,lengthScale));
+    float spread = max(1.35, focus * pow(ratio2, ratio2 < 1. ? 2.5 : -1.25));
+    // cos(theta / 2)^(2s) = ((1 + cos(theta))/2)^s.
+    // Normalize to unit azimuthal mean using the asymptotic expansion
+    // of sqrt(pi) * Gamma(s+1)/Gamma(s+1/2).
+    float norm = sqrt(PI * (spread + .25 + .03125 / spread));
+    vec2 halfCos2 = clamp(.5 + .5*vec2(align,-align), .0, 1.);
+    vec2 energy = sqrt(norm * pow(halfCos2,vec2(spread)));
+
+    // Use a fixed reference latitude for dispersion. A moving aircraft
+    // shouldn't change the accumulated phases of an entire wave field.
+    float omega = sqrt(9.81 * TAU * oceanRepeats[band] * cycles / 3850.);
+    float phi = (TAU / 1024.) * round(omega * (1024. / TAU)) * frame.ocean.w;
+    vec2 rotor = vec2(cos(phi), -sin(phi));
+    vec2 incident = amp * energy.x * multiply(gaussian(n, band), rotor);
+    vec2 returnWave = amp * energy.y * multiply(gaussian(-n, band), rotor) * vec2(1., -1.);
+    vec2 h = incident + returnWave;
+    // Exponentially weighted history of convergence k*H at every frequency.
+    // Integrating the rotating phasors analytically gives a lingering foam
+    // signal even on the first frame of a random-access recording.
+    float lag = omega * (band == 0 ? 2.15 : .83);
+    vec2 delta = incident - returnWave;
+    vec2 memory = k * (h + lag * vec2(-delta.y, delta.x)) / (1. + lag * lag);
+    // H(-k) = conjugate H(k). Pack two real spatial fields into each
+    // complex transform: elevation + i*Dx and Dz + i*memory.
+    vec2 ih = vec2(-h.y, h.x);
+    return vec4(h * (1. - d.x), ih * d.y + vec2(-memory.y, memory.x));
+}
+
+// In-place radix-2 inverse FFT. One workgroup owns a whole row, then a
+// whole column. Both complex fields share the same twiddle multiplication.
+shared vec4 row[waveSide];
+void main() {
+    int band = int(gl_WorkGroupID.y);
+    int index = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int start = waveSide * waveSide * band;
+    for (int i = lane; i < waveSide; i += waveSide / 2) {
+        vec4 v;
+        if (pass.column == 0u)
+            v = spectrum(ivec2(i, index), band);
+        else
+            v = waves.data[start + i * waveSide + index];
+        row[bitfieldReverse(uint(i)) >> 24u] = v;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (int width = 1; width < waveSide; width *= 2) {
+        int t = lane & (width - 1);
+        int first = 2 * lane - t;
+        float angle = PI * float(t) / float(width);
+        vec4 a = row[first], b = row[first + width];
+        vec4 odd = b * cos(angle) + (b.yxwz * vec4(-1., 1., -1., 1.)) * sin(angle);
+        row[first] = a + odd;
+        row[first + width] = a - odd;
+        barrier();
+    }
+    for (int i = lane; i < waveSide; i += waveSide / 2) {
+        int pos = pass.column == 0u ? index * waveSide + i : i * waveSide + index;
+        waves.data[start + pos] = row[i];
+    }
+}
