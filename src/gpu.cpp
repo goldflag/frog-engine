@@ -1,4 +1,5 @@
 #include "gpu.hpp"
+#include "relief.hpp"
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -49,7 +50,7 @@ struct Image {
     VkDeviceMemory memory{};
     VkImageView view{};
     VkDeviceSize bytes{};
-    uint32_t mips{1};
+    uint32_t mips{1}, layers{1};
 };
 struct Buffer {
     VkBuffer buffer{};
@@ -64,7 +65,7 @@ struct Slot {
     VkDescriptorSet bindings{};
     VkQueryPool query{};
     bool measured{};
-    Buffer uniforms, patch, overlay;
+    Buffer uniforms, patch, overlay, pages, staging;
     Image depth, offscreen;
 };
 struct SurfaceImage {
@@ -85,7 +86,7 @@ void barrier(VkCommandBuffer cmd, const Image& tex, VkImageLayout before, VkImag
     const VkImageAspectFlags aspect = after == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                           ? VK_IMAGE_ASPECT_DEPTH_BIT
                                           : VK_IMAGE_ASPECT_COLOR_BIT;
-    b.subresourceRange = {aspect, first, count, 0, 1};
+    b.subresourceRange = {aspect, first, count, 0, tex.layers};
     vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
@@ -96,12 +97,27 @@ void writeCapture(const fs::path& path, Size size, VkFormat fmt, void* pixels) {
     auto* surface =
         SDL_CreateSurfaceFrom(int(size.width), int(size.height), format, pixels, int(size.width * 4));
     ensure(surface != nullptr, SDL_GetError());
-    const bool written = SDL_SavePNG(surface, path.string().c_str());
+    const auto encoded = path.u8string();
+    const char* out = reinterpret_cast<const char*>(encoded.c_str());
+    const bool written = SDL_SavePNG(surface, out);
     SDL_DestroySurface(surface);
     ensure(written, "Screenshot failed: " + std::string(SDL_GetError()));
-    std::printf("Saved %s (%ux%u)\n", path.string().c_str(), size.width, size.height);
+    std::printf("Saved %s (%ux%u)\n", out, size.width, size.height);
 }
 } // namespace
+
+std::vector<uint16_t> loadHeights(const fs::path& data, const std::string& id) {
+    auto path = data / (id + ".h16.bin");
+    if (!fs::exists(path) || !fs::exists(data / (id + ".rgba.bin")))
+        throw std::runtime_error("Missing terrain in " + data.string() + ". Run uv run tools/" + id +
+                                 ".py first.");
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    std::vector<uint16_t> values(id == "planet" ? demWidth * demWidth / 2 : resolution * resolution);
+    const auto bytes = std::streamsize(values.size() * sizeof(uint16_t));
+    if (input.tellg() != bytes || !input.seekg(0).read(reinterpret_cast<char*>(values.data()), bytes))
+        throw std::runtime_error("Invalid height map. Rebuild with tools/" + id + ".py.");
+    return values;
+}
 
 struct Gpu::Impl {
     fs::path shaderDir;
@@ -118,8 +134,8 @@ struct Gpu::Impl {
     VkPipelineLayout pipelineLayout{};
     VkDescriptorPool descriptors{};
     std::array<VkPipeline, 3> pipelines{};
-    std::array<VkSampler, 5> samplers{};
-    std::array<Image, 5> textures{};
+    std::array<VkSampler, 11> samplers{};
+    std::array<Image, 11> textures{};
     std::array<Slot, inFlight> slots{};
     Buffer index, readback;
     uint32_t drawIndices{};
@@ -128,16 +144,19 @@ struct Gpu::Impl {
     VkFormat colorFormat = VK_FORMAT_B8G8R8A8_SRGB;
     Size extentPx{};
     bool vsync{}, anisotropic{}, dirty{}, canCapture{true};
+    bool streaming{}, atlasReady{};
     unsigned current{};
     VkDeviceSize allocated{};
     ~Impl();
     void init(SDL_Window*, bool validation);
-    void setup(std::span<const uint16_t> height, std::span<const uint16_t> detail, const fs::path& assets);
+    void setup(Terrain, const fs::path& assets);
+    void stream(Slot&, const TileSet*);
     void makeTargets(Size);
     void freeTargets();
     uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags wanted);
     Buffer buffer(VkDeviceSize bytes, VkBufferUsageFlags usage);
-    Image image(uint32_t w, uint32_t h, VkFormat, VkImageUsageFlags usage, uint32_t mips = 1);
+    Image image(uint32_t w, uint32_t h, VkFormat, VkImageUsageFlags usage, uint32_t mips = 1,
+                uint32_t layers = 1);
     void makeView(Image& img, VkFormat fmt);
     void destroy(Buffer&);
     void destroy(Image&);
@@ -158,10 +177,31 @@ void Gpu::Impl::init(SDL_Window* window, bool validation) {
         info.enabledLayerCount = 1;
         info.ppEnabledLayerNames = &validationLayer;
     }
+    std::vector<const char*> instanceExtensions;
     if (window) {
-        info.ppEnabledExtensionNames = SDL_Vulkan_GetInstanceExtensions(&info.enabledExtensionCount);
-        ensure(info.ppEnabledExtensionNames != nullptr, SDL_GetError());
+        uint32_t count = 0;
+        auto names = SDL_Vulkan_GetInstanceExtensions(&count);
+        ensure(names != nullptr, SDL_GetError());
+        instanceExtensions.assign(names, names + count);
     }
+#ifdef __APPLE__
+    // Make a second Vulkan driver available for developer testing when the
+    // SDK portability ICD is selected. The packaged app selects KosmicKrisp.
+    constexpr auto portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    uint32_t count = 0;
+    VK_TRY(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr));
+    std::vector<VkExtensionProperties> extensions(count);
+    VK_TRY(vkEnumerateInstanceExtensionProperties(nullptr, &count, extensions.data()));
+    if (std::any_of(extensions.begin(), extensions.end(),
+                    [&](const auto& e) { return !std::strcmp(e.extensionName, portability); })) {
+        if (std::none_of(instanceExtensions.begin(), instanceExtensions.end(),
+                         [&](const char* e) { return !std::strcmp(e, portability); }))
+            instanceExtensions.push_back(portability);
+        info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+#endif
+    info.enabledExtensionCount = uint32_t(instanceExtensions.size());
+    info.ppEnabledExtensionNames = instanceExtensions.data();
     VK_TRY(vkCreateInstance(&info, nullptr, &instance));
     if (window && !SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface))
         throw std::runtime_error(SDL_GetError());
@@ -231,11 +271,20 @@ void Gpu::Impl::init(SDL_Window* window, bool validation) {
     dev.pEnabledFeatures = &features;
     dev.queueCreateInfoCount = 1;
     dev.pQueueCreateInfos = &q;
-    const char* swapExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    if (surface) {
-        dev.enabledExtensionCount = 1;
-        dev.ppEnabledExtensionNames = &swapExtension;
-    }
+    std::vector<const char*> deviceExtensions;
+    if (surface)
+        deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef __APPLE__
+    VK_TRY(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr));
+    extensions.resize(count);
+    VK_TRY(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data()));
+    constexpr auto subset = "VK_KHR_portability_subset";
+    if (std::any_of(extensions.begin(), extensions.end(),
+                    [&](const auto& e) { return !std::strcmp(e.extensionName, subset); }))
+        deviceExtensions.push_back(subset);
+#endif
+    dev.enabledExtensionCount = uint32_t(deviceExtensions.size());
+    dev.ppEnabledExtensionNames = deviceExtensions.data();
     VK_TRY(vkCreateDevice(physical, &dev, nullptr, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -293,21 +342,23 @@ Buffer Gpu::Impl::buffer(VkDeviceSize bytes, VkBufferUsageFlags usage) {
 void Gpu::Impl::makeView(Image& img, VkFormat fmt) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img.image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = img.layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange = {fmt == depthFormat ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0,
-                           img.mips, 0, 1};
+                           img.mips, 0, img.layers};
     VK_TRY(vkCreateImageView(device, &vi, nullptr, &img.view));
 }
-Image Gpu::Impl::image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t mips) {
+Image Gpu::Impl::image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t mips,
+                       uint32_t layers) {
     Image img;
     img.mips = mips;
+    img.layers = layers;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.extent = {w, h, 1};
     ci.format = format;
     ci.mipLevels = mips;
-    ci.arrayLayers = 1;
+    ci.arrayLayers = layers;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
@@ -398,6 +449,10 @@ void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, 
     sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (binding >= 6 && binding <= 8)
+        sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (binding == 11)
+        sampler.addressModeU = sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.maxLod = float(levels - 1);
     if (anisotropic && (binding == 2 || binding == 5)) {
         sampler.anisotropyEnable = true;
@@ -405,10 +460,36 @@ void Gpu::Impl::upload(int binding, const void* data, size_t bytes, uint32_t w, 
     }
     VK_TRY(vkCreateSampler(device, &sampler, nullptr, &samplers[binding - 1]));
 }
-void Gpu::Impl::setup(std::span<const uint16_t> height, std::span<const uint16_t> detail,
-                      const fs::path& assets) {
-    upload(1, height.data(), height.size_bytes(), resolution, resolution, VK_FORMAT_R16_UNORM);
+void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
+    auto height = terrain.heights, detail = terrain.detail;
+    streaming = terrain.pages != nullptr;
+    upload(6, terrain.planet.data(), terrain.planet.size_bytes(), demWidth, demWidth / 2,
+           VK_FORMAT_R16_UNORM);
     {
+        auto day = readFile(assets / "planet.rgba.bin", planetWidth * planetWidth * 2);
+        upload(7, day.data(), day.size(), planetWidth, planetWidth / 2, VK_FORMAT_R8G8B8A8_SRGB);
+    }
+    {
+        auto cloud = readFile(assets / "planet.clouds.bin", demWidth * demWidth / 2);
+        upload(8, cloud.data(), cloud.size(), demWidth, demWidth / 2, VK_FORMAT_R8_UNORM);
+    }
+    { // Array layers use tile-local UVs. Bilinear sampling is independent
+        // of which worker finished first, even on an arbitrary cache hit.
+        auto atlas = [&](VkFormat format) {
+            const int side = streaming ? tileWidth : 1;
+            return image(side, side, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1,
+                         streaming ? capacity : 2);
+        };
+        textures[8] = atlas(VK_FORMAT_R16_UNORM);
+        textures[9] = atlas(VK_FORMAT_R8G8B8A8_SRGB);
+        VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        info.magFilter = info.minFilter = VK_FILTER_LINEAR;
+        info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        for (int k : {8, 9})
+            VK_TRY(vkCreateSampler(device, &info, nullptr, &samplers[k]));
+    }
+    if (!height.empty()) {
+        upload(1, height.data(), height.size_bytes(), resolution, resolution, VK_FORMAT_R16_UNORM);
         auto photo = readFile(assets / "alps.rgba.bin", resolution * resolution * 4);
         upload(2, photo.data(), photo.size(), resolution, resolution, VK_FORMAT_R8G8B8A8_SRGB);
     }
@@ -419,6 +500,10 @@ void Gpu::Impl::setup(std::span<const uint16_t> height, std::span<const uint16_t
     }
     auto font = readFile(assets / "hud.r8", hudAtlasWidth * hudAtlasHeight);
     upload(3, font.data(), font.size(), hudAtlasWidth, hudAtlasHeight, VK_FORMAT_R8_UNORM);
+    {
+        auto relief = rockRelief();
+        upload(11, relief.data(), relief.size(), reliefSide, reliefSide, VK_FORMAT_R8G8B8A8_UNORM);
+    }
     auto indices = patchIndices();
     drawIndices = static_cast<uint32_t>(indices.size());
     index = buffer(indices.size() * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -426,23 +511,26 @@ void Gpu::Impl::setup(std::span<const uint16_t> height, std::span<const uint16_t
 
     constexpr auto imageType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     constexpr auto uboType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    const VkDescriptorSetLayoutBinding bindings[] = {
-        {0, uboType, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, imageType, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {2, imageType, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {3, imageType, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {4, imageType, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {5, imageType, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-    };
+    constexpr uint32_t descriptorCount = 13;
+    std::array<VkDescriptorSetLayoutBinding, descriptorCount> bindings{};
+    for (uint32_t i = 0; i < descriptorCount; ++i) {
+        auto& b = bindings[i];
+        b.binding = i;
+        b.descriptorCount = 1;
+        b.descriptorType = (i == 0 || i == 12) ? uboType : imageType;
+        b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (i == 0 || i == 1 || i == 4 || i == 6 || i == 9 || i == 12)
+            b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
+    }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 6;
-    li.pBindings = bindings;
+    li.bindingCount = descriptorCount;
+    li.pBindings = bindings.data();
     VK_TRY(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout));
     VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pi.setLayoutCount = 1;
     pi.pSetLayouts = &layout;
     VK_TRY(vkCreatePipelineLayout(device, &pi, nullptr, &pipelineLayout));
-    VkDescriptorPoolSize sizes[] = {{uboType, inFlight}, {imageType, 5 * inFlight}};
+    VkDescriptorPoolSize sizes[] = {{uboType, 2 * inFlight}, {imageType, 11 * inFlight}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = inFlight;
     dpi.poolSizeCount = 2;
@@ -450,6 +538,10 @@ void Gpu::Impl::setup(std::span<const uint16_t> height, std::span<const uint16_t
     VK_TRY(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptors));
     for (auto& s : slots) {
         s.uniforms = buffer(sizeof(Frame), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        s.pages = buffer(sizeof(PageTable), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        std::memset(s.pages.map, 0, sizeof(PageTable));
+        if (streaming)
+            s.staging = buffer(uploadLimit * tileBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         s.patch = buffer(maxPatches * sizeof(Patch), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         s.overlay = buffer(hudCapacity * sizeof(HudVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -458,23 +550,74 @@ void Gpu::Impl::setup(std::span<const uint16_t> height, std::span<const uint16_t
         ai.pSetLayouts = &layout;
         VK_TRY(vkAllocateDescriptorSets(device, &ai, &s.bindings));
         VkDescriptorBufferInfo bi{s.uniforms.buffer, 0, sizeof(Frame)};
-        VkDescriptorImageInfo images[5]{};
-        VkWriteDescriptorSet write[6]{};
-        for (unsigned i = 0; i < 6; ++i) {
+        VkDescriptorBufferInfo pageInfo{s.pages.buffer, 0, sizeof(PageTable)};
+        VkDescriptorImageInfo images[11]{};
+        VkWriteDescriptorSet write[descriptorCount]{};
+        for (unsigned i = 0; i < descriptorCount; ++i) {
             write[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write[i].dstSet = s.bindings;
             write[i].dstBinding = i;
             write[i].descriptorCount = 1;
             write[i].descriptorType = bindings[i].descriptorType;
-            if (i) {
-                const unsigned t = (i >= 4 && detail.empty()) ? i - 4 : i - 1;
+            if (i == 0)
+                write[i].pBufferInfo = &bi;
+            else if (i == 12)
+                write[i].pBufferInfo = &pageInfo;
+            else {
+                unsigned t = i - 1;
+                if ((i == 4 || i == 5) && detail.empty())
+                    t = i - 4;
+                if (t < 2 && height.empty())
+                    t += 5;
                 images[i - 1] = {samplers[t], textures[t].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 write[i].pImageInfo = &images[i - 1];
-            } else
-                write[i].pBufferInfo = &bi;
+            }
         }
-        vkUpdateDescriptorSets(device, 6, write, 0, nullptr);
+        vkUpdateDescriptorSets(device, descriptorCount, write, 0, nullptr);
     }
+}
+
+// One bounded batch per frame. Staging storage and the page table belong to
+// the current fence slot. The previous frame may still be reading the atlas.
+void Gpu::Impl::stream(Slot& s, const TileSet* tiles) {
+    ensure(streaming == (tiles != nullptr), "Incorrect streaming state");
+    const auto pending = tiles ? tiles->uploads() : std::span<const TileUpload>{};
+    if (tiles)
+        std::memcpy(s.pages.map, tiles->pages().data(), sizeof(PageTable));
+    if (atlasReady && pending.empty())
+        return;
+    constexpr auto shader = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    for (int k = 0; k < 2; ++k) {
+        auto& atlas = textures[8 + k];
+        const auto src = atlasReady ? read : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier(s.cmd, atlas, src, pending.empty() ? read : dst,
+                atlasReady ? shader : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pending.empty() ? shader : transfer,
+                atlasReady ? VK_ACCESS_SHADER_READ_BIT : 0,
+                pending.empty() ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (pending.empty())
+            continue;
+        std::array<VkBufferImageCopy, uploadLimit> regions{};
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto [index, p] = pending[i];
+            auto& copy = regions[i];
+            copy.bufferOffset = i * tileBytes + (k ? 2 * tilePixels : 0);
+            auto* mapped = static_cast<uint8_t*>(s.staging.map) + copy.bufferOffset;
+            if (k)
+                std::memcpy(mapped, p->rgba.data(), 4 * tilePixels);
+            else
+                std::memcpy(mapped, p->heights.data(), 2 * tilePixels);
+            copy.imageExtent = {tileWidth, tileWidth, 1};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, uint32_t(index), 1};
+        }
+        vkCmdCopyBufferToImage(s.cmd, s.staging.buffer, atlas.image, dst, uint32_t(pending.size()),
+                               regions.data());
+        barrier(s.cmd, atlas, dst, read, transfer, shader, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
+    }
+    atlasReady = true;
 }
 
 void Gpu::Impl::makeTargets(Size size) {
@@ -575,8 +718,11 @@ VkPipeline Gpu::Impl::makePipeline(int type) {
     const char* name[] = {"sky", "terrain", "hud"};
     const bool terrain = type == 1, hud = type == 2;
     auto base = shaderDir / name[type];
-    const auto vs = readFile<uint32_t>(base.string() + ".vert.spv");
-    const auto fsCode = readFile<uint32_t>(base.string() + ".frag.spv");
+    auto vertexPath = base, fragmentPath = base;
+    vertexPath += ".vert.spv";
+    fragmentPath += ".frag.spv";
+    const auto vs = readFile<uint32_t>(vertexPath);
+    const auto fsCode = readFile<uint32_t>(fragmentPath);
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (int i = 0; i < 2; ++i) {
         const auto& words = i ? fsCode : vs;
@@ -689,6 +835,8 @@ Gpu::Impl::~Impl() {
             destroy(s.patch);
             destroy(s.uniforms);
             destroy(s.overlay);
+            destroy(s.pages);
+            destroy(s.staging);
             vkDestroySemaphore(device, s.acquired, nullptr);
             vkDestroyFence(device, s.fence, nullptr);
             vkDestroyQueryPool(device, s.query, nullptr);
@@ -706,13 +854,13 @@ Gpu::Impl::~Impl() {
     if (instance)
         vkDestroyInstance(instance, nullptr);
 }
-Gpu::Gpu(SDL_Window* window, Size size, std::span<const uint16_t> heights, std::span<const uint16_t> detail,
-         const fs::path& data, const fs::path& shaders, bool vsync, bool validation)
+Gpu::Gpu(SDL_Window* window, Size size, Terrain terrain, const fs::path& data, const fs::path& shaders,
+         bool vsync, bool validation)
     : p(std::make_unique<Impl>()) {
     p->vsync = vsync;
     p->init(window, validation);
     p->shaderDir = shaders;
-    p->setup(heights, detail, data);
+    p->setup(terrain, data);
     p->makeTargets(size);
     std::printf("Target: %ux%u | Allocated %.1f MiB\n", p->extentPx.width, p->extentPx.height, memoryMiB());
 }
@@ -757,7 +905,7 @@ double Gpu::Impl::timing(Slot& slot) {
 }
 
 DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span<const HudVertex> hud,
-                   const fs::path& capture) {
+                   const fs::path& capture, const TileSet* tiles, std::ostream* raw) {
     DrawTime time;
     auto& g = *p;
     if (g.dirty) {
@@ -798,6 +946,7 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
         vkCmdResetQueryPool(cmd, s.query, 0, 2);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.query, 0);
     }
+    g.stream(s, tiles);
     constexpr auto colorStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     constexpr auto colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     constexpr auto depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -848,7 +997,7 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
     if (s.query)
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.query, 1);
 
-    const bool shot = !capture.empty() && g.canCapture;
+    const bool shot = (!capture.empty() || raw) && g.canCapture;
     if (shot) {
         if (!g.readback.buffer)
             g.readback = g.buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -896,7 +1045,13 @@ DrawTime Gpu::draw(const Frame& frame, std::span<const Patch> patches, std::span
     }
     if (shot) {
         VK_TRY(vkWaitForFences(g.device, 1, &s.fence, true, UINT64_MAX));
-        writeCapture(capture, g.extentPx, g.colorFormat, g.readback.map);
+        if (raw) {
+            ensure(!g.surface && g.colorFormat == VK_FORMAT_B8G8R8A8_SRGB,
+                   "BGRA capture requires offscreen rendering");
+            raw->write(static_cast<const char*>(g.readback.map), std::streamsize(w) * h * 4);
+            ensure(bool(*raw), "Writing raw frames failed");
+        } else
+            writeCapture(capture, g.extentPx, g.colorFormat, g.readback.map);
     }
     g.current = (g.current + 1) % inFlight;
     time.drawn = true;

@@ -1,9 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "atmosphere.glsl"
+#include "pages.glsl"
 
 layout(location = 0) in vec3 worldPosition;
-layout(location = 1) in float lodLevel;
+layout(location = 1) flat in float lodLevel;
+layout(location = 2) in vec2 localOffset;
+layout(location = 3) in vec2 geoDelta;
 layout(set = 0, binding = 1) uniform sampler2D heights;
 layout(set = 0, binding = 2) uniform sampler2D satellite;
 layout(set = 0, binding = 4) uniform sampler2D detailHeight;
@@ -14,12 +17,8 @@ float heightAt(sampler2D dem, vec2 uv, float lod) {
     return textureLod(dem, uv, lod).r * 65535.0;
 }
 
-// Match the vertex transition. 0 in eye.w means only the base chart is present.
 float detailWeight(vec2 p) {
-    if (frame.eye.w <= 0.0) return 0.0;
-    float edge = max(abs(p.x), abs(p.y));
-    return (1.0 - smoothstep(9900.0, 12000.0, edge))
-         * (1.0 - smoothstep(9000.0, 20000.0, length(p - frame.eye.xz)));
+    return swissWeight(p, length(p - frame.eye.xz));
 }
 
 // Take derivatives at each source's own scale before blending. A transition
@@ -55,9 +54,11 @@ Maps readMaps(sampler2D dem, sampler2D photo, float extent, vec2 dx, vec2 dy, fl
 }
 
 Maps sampleTerrain(vec2 dx, vec2 dy, float footprint, float fine) {
-    if (fine <= 0.0) return readMaps(heights, satellite, frame.world.x, dx, dy, footprint);
+    if (fine <= 0.0)
+        return readMaps(heights, satellite, frame.world.x, dx, dy, footprint);
     Maps inner = readMaps(detailHeight, detailPhoto, frame.eye.w, dx, dy, footprint);
-    if (fine >= 1.0) return inner;
+    if (fine >= 1.0)
+        return inner;
     Maps data = readMaps(heights, satellite, frame.world.x, dx, dy, footprint);
     data.height = mix(data.height, inner.height, fine);
     data.gradient = mix(data.gradient, inner.gradient, fine);
@@ -116,9 +117,8 @@ vec3 surfaceRadiance(Maps data, float footprint, float fineWeight, vec3 ray) {
     float low = data.low;
     float detail = (lum - low) / (0.024 + lum + low);
     float cliff = 1.0 - smoothstep(0.45, 0.82, normal.y);
-    float lake = (1.0 - smoothstep(0.003, 0.033, length(gradient)))
-               * smoothstep(0.012, 0.037, photo.b - photo.r)
-               * (1.0 - smoothstep(0.10, 0.24, lum));
+    float lake = (1.0 - smoothstep(0.003, 0.033, length(gradient))) *
+                 smoothstep(0.012, 0.037, photo.b - photo.r) * (1.0 - smoothstep(0.10, 0.24, lum));
     float snow = smoothstep(0.32, 0.80, lum);
     float frozen = smoothstep(2700.0, 3650.0, h) * smoothstep(0.59, 0.91, normal.y);
     snow = max(snow, frozen * smoothstep(0.08, 0.52, lum));
@@ -142,10 +142,11 @@ vec3 surfaceRadiance(Maps data, float footprint, float fineWeight, vec3 ray) {
         vec2 p = worldPosition.xz;
         vec2 strata = vec2(dot(p, vec2(0.91, -0.42)), h + dot(p, vec2(0.13, -0.17)));
         vec3 broad = lattice(turn * p / 24.0) * (1.0 - smoothstep(9.0, 32.0, footprint));
-        vec3 bands = lattice(strata / vec2(55.0, 24.0) + 0.7 * broad.x) * cliff
-                   * (1.0 - smoothstep(15.0, 60.0, footprint));
+        vec3 bands = lattice(strata / vec2(55.0, 24.0) + 0.7 * broad.x) * cliff *
+                     (1.0 - smoothstep(15.0, 60.0, footprint));
         vec3 fine = lattice((p + h * vec2(-0.31, 0.21)) / 7.0) * (1.0 - smoothstep(2.0, 9.0, footprint));
-        vec3 grit = lattice((turn * p - h * vec2(0.22, 0.34)) / 1.6) * (1.0 - smoothstep(0.5, 1.8, footprint));
+        vec3 grit =
+            lattice((turn * p - h * vec2(0.22, 0.34)) / 1.6) * (1.0 - smoothstep(0.5, 1.8, footprint));
         float rough = (0.35 + 0.38 * cliff) * (1.0 - 0.64 * snow) * (1.0 - lake);
         rough *= 1.0 - 0.60 * fineWeight;
         float reliefValue = 0.62 * bands.x + broad.x + 0.8 * fine.x + 0.65 * grit.x;
@@ -176,36 +177,157 @@ vec3 surfaceRadiance(Maps data, float footprint, float fineWeight, vec3 ray) {
     return radiance;
 }
 
+// Different zoom levels can coexist within a draw. Fade missing neighbours
+// to their parents. Everything beyond the tile pyramid uses the same global
+// imagery that fills the visible disc from space.
+float tileHeight(PageSample page, vec2 offset) {
+    vec3 uv = page.uv + vec3(offset / 256., 0.);
+    return textureLod(pageHeight, uv, 0.).r * 65535.;
+}
+// Three projections in Earth-fixed metres. The texture repeats every
+// 512 metres, a divisor of the camera origin period. Detail stays fixed to
+// the rocks through tile replacements, origin shifts and the date line.
+layout(set = 0, binding = 11) uniform sampler2D rockMap;
+void fineRelief(inout vec3 albedo, inout vec3 slope, vec3 normal, float weight, float footprint) {
+    if (footprint >= 39. || weight <= .001)
+        return;
+    vec2 longitude = frame.stream.xz;
+    vec3 east = vec3(-longitude.y, longitude.x, 0.);
+    vec3 up = vec3(longitude * frame.globe.x, frame.globe.y);
+    vec3 south = vec3(longitude * frame.globe.y, -frame.globe.x);
+    mat3 axes = mat3(east, up, south);
+    float dip = dot(localOffset, localOffset) * frame.world.y / (1. + normal.y);
+    vec3 point = frame.surfaceOrigin.xyz +
+                 axes * (vec3(localOffset.x, -dip, localOffset.y) + normal * worldPosition.y);
+    vec3 uv = point / 512.;
+    float lod = log2(max(1., footprint));
+    vec3 plane = axes * slope;
+    vec3 w = plane * plane;
+    vec3 x = (textureLod(rockMap, uv.yz, lod).rgb * 2. - 1.) * w.x;
+    vec3 y = (textureLod(rockMap, uv.zx, lod).rgb * 2. - 1.) * w.y;
+    vec3 z = (textureLod(rockMap, uv.xy, lod).rgb * 2. - 1.) * w.z;
+    vec3 gradient = vec3(y.b + z.g, z.b + x.g, x.b + y.g);
+    float strength = weight * (1. - smoothstep(16., 39., footprint));
+    albedo *= 1. + strength * (x.r + y.r + z.r) * .42;
+    slope = normalize(slope + strength * .31 * (transpose(axes) * gradient));
+}
+// Blend the source samples before evaluating lighting. A pixel on a fading
+// tile edge pays for one material evaluation regardless of its parent count.
+void samplePage(PageSample page, float weight, inout vec3 photo, inout vec4 relief) {
+    photo += weight * textureLod(pagePhoto, page.uv, 0.).rgb;
+    float h = tileHeight(page, vec2(0.));
+    float e = tileHeight(page, vec2(1., 0.)), w = tileHeight(page, vec2(-1., 0.));
+    float n = tileHeight(page, vec2(0., -1.)), s = tileHeight(page, vec2(0., 1.));
+    vec2 gradient = vec2(e - w, s - n) / max(2., 2. * page.scale);
+    float ridge = (h - (e + w + n + s) * .25) / max(1., page.scale);
+    relief += weight * vec4(h, gradient, ridge);
+}
+vec3 shadePages(vec3 photo, vec4 relief, vec3 normal, vec3 ray, float footprint) {
+    float h = relief.x;
+    vec2 gradient = relief.yz;
+    float ridge = relief.w;
+    vec3 slope = normalize(normal - vec3(gradient.x, 0., gradient.y));
+    float snow = smoothstep(.35, .82, dot(photo, luma));
+    vec3 albedo = .54 * photo + .35 * sqrt(photo) + vec3(.008, .012, .004);
+    albedo = mix(albedo, vec3(.78, .84, .92), .4 * snow);
+    float water = (1. - smoothstep(.0005, .028, length(gradient))) *
+                  max(ocean(photo, h),
+                      smoothstep(.006, .055, photo.b - photo.r) * (1. - smoothstep(.07, .19, photo.g)));
+    if (frame.world.w == 2.) {
+        albedo = mix(vec3(.08, .16, .06), vec3(.69, .78, .87), smoothstep(1300., 3600., h));
+    }
+    float rock = smoothstep(.045, .55, length(gradient)) * (1. - water) * (1. - .60 * snow);
+    fineRelief(albedo, slope, normal, rock, footprint);
+    float solar = dot(normal, frame.sun.xyz);
+    float cosine = max(0., dot(slope, frame.sun.xyz));
+    vec3 sky = skyAt(solar) * vec3(1.38, 1.22, 1.) * (.65 + .35 * slope.y);
+    vec3 direct = sunlightAt(h * .001, solar);
+    vec3 color = albedo * (sky + direct * cosine) * clamp(1. + 1.22 * ridge, .54, 1.32);
+    if (water > 0.) {
+        float glare = pow(max(0., dot(reflect(ray, normal), frame.sun.xyz)), 160.);
+        vec3 lake = mix(blueWater(photo), sky, .06 + .52 * pow(1. - abs(dot(normal, ray)), 4.));
+        color = mix(color, lake * (.08 + .92 * smoothstep(-.06, .21, solar)) + direct * glare * .63, water);
+    }
+    return color;
+}
+vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float distanceM, out float zoom) {
+    vec3 result = vec3(0.);
+    float parent = 1.;
+    zoom = 0.;
+    if (frame.stream.y > 0. && poleFade(angle) > 0.) {
+        vec2 mt = mercatorOffset(angle);
+        vec3 photo = vec3(0.);
+        vec4 relief = vec4(0.);
+        float target = pageLimit(angle, max(footprint * .67, distanceM / 1750.));
+        for (int z = min(13, int(ceil(target))); z >= 6 && parent > .0001; --z) {
+            PageSample page;
+            if (!lookup(mt, z, target, page))
+                continue;
+            float alpha = page.weight * poleFade(angle);
+            samplePage(page, parent * alpha, photo, relief);
+            zoom += parent * alpha * float(z);
+            parent *= 1. - alpha;
+        }
+        float weight = 1. - parent;
+        if (weight > .0001)
+            result = weight * shadePages(photo / weight, relief / weight, normal, ray, footprint);
+    }
+    float night = 1. - smoothstep(-.2, .03, dot(normal, frame.sun.xyz));
+    if (night > 0. && parent < 1.) {
+        result +=
+            (1. - parent) * nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, dot(normal, frame.sun.xyz));
+    }
+    if (parent > .0001)
+        result += parent * worldSurface(normal, ray, distanceM, false);
+    return result;
+}
+
 void main() {
-    vec2 uv = worldPosition.xz / frame.world.x + 0.5;
-    vec2 dx = dFdx(worldPosition.xz);
-    vec2 dy = dFdy(worldPosition.xz);
+    vec2 dx = dFdx(localOffset), dy = dFdy(localOffset);
+    vec2 mapDx = dFdx(worldPosition.xz), mapDy = dFdy(worldPosition.xz);
     float footprint = max(length(dx), length(dy));
     vec3 ray = viewRay();
-    float edge = max(abs(worldPosition.x), abs(worldPosition.z)) / frame.world.x;
-    vec3 result;
-    if (edge >= 0.5) {
-        result = background(ray);
-    } else {
-        float fine = detailWeight(worldPosition.xz);
-        Maps data = sampleTerrain(dx, dy, footprint, fine);
-        vec3 surface = surfaceRadiance(data, footprint, fine, ray);
-        float distanceKm = 0.001 * length(worldPosition - frame.eye.xyz);
-        result = aerialPerspective(surface, ray, distanceKm, worldPosition.y * 0.001);
-        // Ease the corners and vary the distant veil over the landscape so
-        // the boundary of the photographic coverage is hidden in haze.
-        if (edge > 0.13) {
-            float away = length(worldPosition.xz - frame.eye.xz);
-            float distant = smoothstep(4000.0, 25000.0, away);
-            float radial = mix(edge, length(uv - 0.5), 0.67 * distant);
-            float veil = lattice(worldPosition.xz / 9800.0).x * 0.045;
-            float fade = smoothstep(0.36 - 0.16 * distant + veil, 0.5, radial);
-            if (fade > 0.0) result = mix(result, background(ray), fade);
-        }
+    float away = length(localOffset);
+    float reach = terrainReach();
+    float mesh =
+        (1. - smoothstep(.70 * reach, reach, away)) * (1. - smoothstep(170000., 420000., frame.eye.y));
+    if (mesh <= 0.) {
+        color = displayColor(background(ray));
+        return;
     }
-    if (frame.world.w == 1.0) {
-        vec3 tint = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + 2.4 * lodLevel);
-        result = mix(result, 0.44 * tint, 0.54);
+    vec3 normal = groundNormal(localOffset);
+    vec2 angle = frame.globe.x < .2 ? angularDelta(normal) : geoDelta;
+    float local = alpsWeight(worldPosition.xz);
+    float fine = swissWeight(worldPosition.xz, away);
+    float rangeM = length(vec2(away, worldPosition.y - frame.eye.y));
+    vec3 surface = vec3(0.);
+    float zoom = 0.;
+    if (local < 1.)
+        surface = outsideAlps(angle, normal, ray, footprint, rangeM, zoom);
+    if (local > 0.) {
+        Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
+        vec3 alps = surfaceRadiance(data, footprint, fine, ray);
+        if (frame.sun.y < .04)
+            alps += nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y);
+        surface = mix(surface, alps, local);
+        zoom = mix(zoom, 13. + 2. * fine, local);
     }
+    surface = cloudDeck(surface, ray, normal, rangeM);
+    vec3 result = aerialPerspective(surface, ray, rangeM * .001, worldPosition.y * .001);
+    // Above the troposphere almost all of the optical depth is at the ground
+    // end of the path. Integrate the exponential profile there analytically.
+    if (frame.eye.y > 18000.) {
+        float cosine = max(.065, -dot(normal, ray));
+        vec2 column = exp(-invScale * (worldPosition.y * .001)) / (invScale * cosine);
+        vec3 high = airAt(surface, ray, column, 2., dot(normal, frame.sun.xyz));
+        result = mix(result, high, smoothstep(18000., 64000., frame.eye.y));
+    }
+    if (frame.world.w == 1. || frame.world.w == 3.) {
+        float level = frame.world.w == 1. ? lodLevel : zoom;
+        vec3 tint = .5 + .5 * cos(vec3(0., 2.1, 4.2) + 2.4 * level);
+        result = mix(result, .44 * tint, .54);
+    }
+    if (mesh < 1.)
+        result = mix(background(ray), result, mesh);
     color = displayColor(result);
 }

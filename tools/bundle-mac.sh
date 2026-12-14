@@ -25,11 +25,7 @@ res="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$frameworks" "$res/"{data,shaders,vulkan/icd.d,Credits}
 touch "$res/frog-development-package"
 cp "$release/frog" "$exe"
-cp "$release"/shaders/*.spv "$res/shaders/"
-cp data/{hud.r8,hud-Inter-OFL.txt,alps.h16.bin,alps.rgba.bin} "$res/data/"
-cp tools/alps.md LICENSE "$res/Credits/"
-for f in data/swiss.*.bin; do if [[ -f "$f" ]]; then cp "$f" "$res/data/"; fi; done
-if [[ -f tools/swiss.md ]]; then cp tools/swiss.md "$res/Credits/"; fi
+python3 tools/runtime_files.py "$release" "$res"
 
 # Follow the exact SDL3 selected by CMake. Remove build-tree and Homebrew rpaths.
 sdl="$(otool -L "$exe" | awk '/libSDL3[.0-9]*\.dylib / {print $1; exit}')"
@@ -59,8 +55,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>frog</string>
   <key>CFBundleIconFile</key><string>Frog.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

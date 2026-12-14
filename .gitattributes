@@ -2,3 +2,4 @@
 data/hud.r8 binary
 # Keep the pinned upstream notice byte-for-byte for the atlas checksum.
 data/hud-Inter-OFL.txt -text -whitespace
+third_party/stb_image.h -text -whitespace

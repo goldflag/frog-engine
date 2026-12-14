@@ -1,0 +1,40 @@
+Frog Engine  /  Earth
+
+Extract the complete archive before starting. Keep data and shaders beside the
+executable. A GPU with a Vulkan 1.3 driver and dynamic rendering is required.
+
+Windows x64
+  Double-click frog.exe. For a local test, double-click Run diagnostics.cmd.
+  It saves four images and timing logs under Diagnostics. Nothing is uploaded.
+
+Linux x64
+  Run ./run.sh from the extracted folder. Install SDL 3.4+, the Vulkan loader,
+  libcurl.so.4 with the OpenSSL ABI, libstdc++ and glibc. This build uses glibc
+  symbols through 2.35 and libstdc++ symbols through GLIBCXX_3.4.30.
+
+First flight
+  5      Return to the globe. Drag to move, scroll to zoom, right-drag to tilt.
+  6      Descend from space into the Swiss Alps.
+  7      Fly across the border to Milan.
+  8      See Europe at night.
+  9      Circle Mount Fuji.
+  1-4    Start the four original Alpine flights.
+
+Explore
+  F      Find a city, a landmark or decimal coordinates such as 35.361, 138.727.
+         Press Enter for daylight or Shift+Enter to keep the sun in position.
+  G      Look down from the current altitude.
+  O      Orbit a terrain point. You can also double-click terrain while flying.
+  Space  Pause or resume the route.
+  WASD   Fly freely. Use Q and E for altitude and hold Shift to move faster.
+  H      Show the full controls. Tab hides the instruments.
+  F12    Save a screenshot under captures.
+  Esc    Close the search panel or exit.
+
+Search runs locally. The viewer streams visible terrain from EOX and AWS.
+Tile requests reveal which map area is being viewed. To use the included
+and previously cached maps only, run frog.exe --offline on Windows or
+./run.sh --offline on Linux. Use --help for the complete command line.
+
+Keep the visible imagery attribution on exports. The Credits directory lists
+the data sources and licenses.

@@ -1,45 +1,71 @@
 #version 450
-layout(location=0) in vec4 grid;
-layout(set=0,binding=0,std140) uniform Frame {
-    mat4 viewProj;
-    vec4 eye, rightTan, upTan, forwardTime, sun, viewport, world;
-} frame;
-layout(set=0,binding=1) uniform sampler2D heights;
-layout(set=0,binding=4) uniform sampler2D detailHeight;
-layout(location=0) out vec3 worldPosition;
-layout(location=1) out float lodLevel;
+#extension GL_GOOGLE_include_directive : require
+#include "pages.glsl"
 
-void main() {
-    // Nested square rings, sharing one index buffer. The outside band collapses pairs
-    // of vertices onto exactly the world lattice used by the next coarser ring.
-    vec2 cell = grid.xy + vec2(gl_VertexIndex % 65, gl_VertexIndex / 65);
-    float spacing = grid.z;
-    vec2 vertex = floor(frame.eye.xz / spacing) + cell;
-    vec2 delta = abs(vertex - frame.eye.xz / spacing);
-    float ring = max(delta.x, delta.y);
-    // As the camera climbs, collapse the innermost mesh before the CPU
-    // drops it. The parent cannot start moving until its child is gone.
-    float altitudeMorph = smoothstep(0.5, 1.0, frame.viewport.z / spacing);
-    float morph = max(smoothstep(182., 250., ring), altitudeMorph);
-    vec2 p = mix(vertex, floor(vertex * .5) * 2., morph) * spacing;
-    vec2 uv = p / frame.world.x + .5;
-    vec2 dist = abs(p - frame.eye.xz);
-    // Identical sampling on either side of the shared edge, including while moving.
-    float d = max(dist.x,dist.y);
-    float mip = max(0., log2(max(1., d) / 7800.));
-    float h = textureLod(heights, uv, mip).r * 65535.;
-    if(frame.eye.w > 0.0) {
-        float weight = (1.0-smoothstep(9900.,12000.,max(abs(p.x),abs(p.y))))
-                     * (1.0-smoothstep(9000.,20000.,length(dist)));
-        if(weight>0.) {
-            float detailMip = max(0.,log2(max(1.,d)/2400.));
-            h=mix(h,textureLod(detailHeight,p/frame.eye.w+.5,detailMip).r * 65535.,weight);
+layout(location = 0) in vec4 grid;
+layout(set = 0, binding = 1) uniform sampler2D heights;
+layout(set = 0, binding = 4) uniform sampler2D detailHeight;
+layout(location = 0) out vec3 worldPosition;
+layout(location = 1) flat out float lodLevel;
+layout(location = 2) out vec2 localOffset;
+layout(location = 3) out vec2 geoDelta;
+
+float streamedHeight(vec2 angle, float d) {
+    float result = 0.;
+    float parent = 1.;
+    if (frame.stream.y > 0. && poleFade(angle) > 0.) {
+        vec2 mt = mercatorOffset(angle);
+        float lod = pageLimit(angle, max(frame.viewport.z, d / 1152.));
+        for (int z = min(13, int(ceil(lod))); z >= 6 && parent > .0001; --z) {
+            PageSample page;
+            if (!lookup(mt, z, lod, page))
+                continue;
+            float alpha = page.weight * poleFade(angle);
+            result += parent * alpha * textureLod(pageHeight, page.uv, 0.).r;
+            parent *= 1. - alpha;
         }
     }
-    h = mix(h, 550., smoothstep(53000.,64000.,max(abs(p.x),abs(p.y))));
-    worldPosition = vec3(p.x,h,p.y);
-    vec3 rel = worldPosition - frame.eye.xyz;
-    rel.y -= .5 * frame.world.y * dot(rel.xz,rel.xz);
-    gl_Position = frame.viewProj * vec4(rel,1.);
+    if (parent > .0001)
+        result += parent * textureLod(earthDEM, mapUV(angle), 0.).r;
+    return result * 65535.;
+}
+
+void main() {
+    // The outer band of each ring collapses onto the next lattice. Height and
+    // imagery depend only on physical position, never on patch ownership.
+    vec2 cell = grid.xy + vec2(gl_VertexIndex % 65, gl_VertexIndex / 65);
+    float spacing = grid.z;
+    vec2 phase = frame.grid.xy / spacing;
+    vec2 vertex = floor(phase) + cell;
+    vec2 delta = abs(vertex - phase);
+    float ring = max(delta.x, delta.y);
+    float altitudeMorph = smoothstep(.5, 1., frame.viewport.z / spacing);
+    float morph = max(smoothstep(182., 250., ring), altitudeMorph);
+    vec2 offset = mix(vertex, floor(vertex * .5) * 2., morph) * spacing - frame.grid.xy;
+    vec3 n = groundNormal(offset);
+    vec2 angle = angularDelta(n);
+    vec2 p = chartLocation(angle);
+    float weight = alpsWeight(p);
+    float dist = length(offset);
+    float d = max(abs(offset.x), abs(offset.y));
+    float h = 0.;
+    if (weight > 0.) {
+        float mip = max(0., log2(max(1., d) / 7800.));
+        h = textureLod(heights, p / frame.world.x + .5, mip).r * 65535.;
+        float fine = swissWeight(p, dist);
+        if (fine > 0.) {
+            float detailMip = max(0., log2(max(1., d) / 2400.));
+            h = mix(h, textureLod(detailHeight, p / frame.eye.w + .5, detailMip).r * 65535., fine);
+        }
+    }
+    if (weight < 1.)
+        h = mix(streamedHeight(angle, dist), h, weight);
+    worldPosition = vec3(p.x, h, p.y);
     lodLevel = grid.w;
+    geoDelta = angle;
+    localOffset = offset;
+    // Exact spherical sagitta without a subtraction of large world coordinates.
+    float dip = dot(offset, offset) * frame.world.y / (1. + n.y);
+    vec3 rel = vec3(offset.x, -dip - frame.eye.y, offset.y) + h * n;
+    gl_Position = frame.viewProj * vec4(rel, 1.);
 }

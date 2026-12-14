@@ -1,9 +1,9 @@
 #pragma once
-
 #include <array>
+#include <cmath>
 #include <cstdint>
-#include <span>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace frog {
@@ -12,13 +12,16 @@ constexpr double radius = 6371000;
 constexpr double centerLat = 46.55, centerLon = 8;
 constexpr float extent = 128000;
 constexpr int resolution = 4096;
+constexpr int planetWidth = 8192, demWidth = 4096;
 constexpr int patchSide = 64;
 constexpr float detailExtent = 24576;
-constexpr int levels = 9;
+constexpr int levels = 11;
 constexpr float finestStep = extent / resolution / 8;
-constexpr float maxRelief = 5000; // conservative elevation bound for the Alps chart
+constexpr float maxRelief = 9500;
 constexpr int maxPatches = 64 + 48 * (levels - 1);
-constexpr double flightBound = 48000;
+constexpr double maxAltitude = 44000000;
+constexpr double descentSeconds = 32, traverseSeconds = 84;
+constexpr int lastView = 9;
 
 struct Vec3 {
     double x{}, y{}, z{};
@@ -26,36 +29,69 @@ struct Vec3 {
     Vec3 operator-(Vec3 b) const { return {x - b.x, y - b.y, z - b.z}; }
     Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
 };
+double dot(Vec3 a, Vec3 b);
 double length(Vec3 v);
 Vec3 unit(Vec3 v);
-Vec3 position(double latitude, double longitude, double elevation);
-double latitude(double z);
-double longitude(double x);
-double elevation(std::span<const uint16_t> heights, double x, double z, double span = extent);
+double smooth(double a, double b, double x);
 
+// Spherical ECEF metres. X points at Greenwich on the equator, Z at the north pole.
+struct Geo {
+    double lat{}, lon{}, alt{}; // degrees north, degrees east, metres above sea level
+};
+struct Tangent {
+    Vec3 east, up, south;
+    Vec3 world(Vec3 local) const;
+    Vec3 local(Vec3 world) const;
+};
+Tangent tangent(Geo at);
+Vec3 position(double lat, double lon, double altitude);
+Geo geographic(Vec3 ecef);
+Vec3 chart(Geo at);
+Vec3 fromChart(Vec3 point);
+double elevation(std::span<const uint16_t> heights, double x, double z, double span = extent);
+double globalHeight(std::span<const uint16_t> heights, Geo at);
+
+struct HeightLayer {
+    virtual double sample(Geo at, double distance, double base) const = 0;
+    virtual ~HeightLayer() = default;
+};
 struct Terrain {
-    std::span<const uint16_t> heights, detail;
-    double surface(double x, double z, double distance = 0) const;
+    std::span<const uint16_t> heights{}, detail{}, planet{};
+    const HeightLayer* pages{};
+    double surface(Geo at, double distance = 0) const;
 };
 
 struct Camera {
-    Vec3 eye;
+    Vec3 eye{position(centerLat, centerLon, 3550)};
     double yaw{}, pitch{}; // radians, yaw north to east, positive pitch up
     double fov = 58 * rad;
     Vec3 forward() const;
     Vec3 right() const;
     Vec3 up() const;
+    Vec3 ray(double x, double y, double aspect) const;
     void aim(Vec3 target);
     void constrain(Terrain);
 };
-// Orbit around a geographic point picked from the current elevation maps.
-// x and y are normalized device coordinates, with +y pointing down.
+
+// x and y are normalized viewport coordinates, with +y pointing down.
 struct Orbit {
     Vec3 focus;
     double yaw, pitch, range, goal;
     static std::optional<Orbit> pick(const Camera&, Terrain, double x, double y, double aspect);
     void drag(double dx, double dy);
     void scroll(double amount);
+    void apply(Camera&, Terrain, double dt);
+};
+
+// North-up map interaction. The selected surface point remains under the cursor.
+struct Globe {
+    double altitude{}, goal{};
+    std::optional<Geo> anchor;
+    double x{}, y{}, aspect{1};
+    explicit Globe(const Camera&);
+    void grab(const Camera&, Terrain, double x, double y, double aspect);
+    void zoom(const Camera&, Terrain, double x, double y, double aspect, double amount);
+    void move(double x, double y, double aspect);
     void apply(Camera&, Terrain, double dt);
 };
 Camera tour(int preset, double seconds);
@@ -69,14 +105,18 @@ struct Frame {
     Float4 eye, rightTan, upTan, forwardTime, sun;
     Float4 viewport; // pixel width, height, minimum metres per pixel, near plane
     Float4 world;
+    Float4 globe;         // cos and sin latitude, longitude and latitude texture coordinates
+    Float4 grid;          // phase of local mesh, metres per longitude radian on chart, chart available
+    Float4 mercator;      // z13 integer tile at camera, fractional offsets
+    Float4 stream;        // cosine of longitude, page count, sine of longitude, clouds
+    Float4 surfaceOrigin; // camera's sea-level ECEF point modulo 8192 m
 };
-static_assert(sizeof(Frame) == 176);
+static_assert(sizeof(Frame) == 256);
 Frame frameOf(const Camera&, uint32_t width, uint32_t height, double time, double hour, float exposure,
               int debug);
-
 struct Patch {
     float x, z, step, level;
-}; // origin in grid cells relative to the level centre
+};
 std::vector<Patch> visiblePatches(const Frame&, bool cull = true);
 std::vector<uint16_t> patchIndices();
 } // namespace frog

@@ -1,14 +1,6 @@
 #version 450
-layout(set = 0, binding = 0, std140) uniform Frame {
-    mat4 viewProj;
-    vec4 eye;
-    vec4 rightTan;
-    vec4 upTan;
-    vec4 forwardTime;
-    vec4 sun;
-    vec4 viewport;
-    vec4 world;
-} frame;
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
 
 layout(location = 0) in vec2 inPosition;
 layout(location = 1) in vec2 inUv;

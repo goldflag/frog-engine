@@ -1,7 +1,10 @@
 #include "hud.hpp"
+#include "places.hpp"
+#include "tiles.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -83,45 +86,100 @@ struct Painter {
         return x;
     }
 
+    void centered(float x, float y, Text str, float em, Color c) {
+        text(x - measure(str, em, 0) * .5f, y, str, em, c);
+    }
+
     void right(float x, float y, Text str, float em, Color c, float track = 0) {
         text(x - measure(str, em, track), y, str, em, c, track);
     }
 };
 
-void attribution(Painter& p, float width, float height, bool swiss) {
-    constexpr Text source = "EOxCloudless cloudless.eox.at by EOX IT Services GmbH";
-    constexpr Text dataset = "(Contains modified Copernicus Sentinel data 2016 & 2017)";
+// The analytical globe can display tile imagery well before the mesh fades in.
+// Keep notices visible even when rendering a clean export.
+int attribution(Painter& p, float width, float height, const HudStats& s) {
+    constexpr Text earth = "NASA Earth Observatory   /   SRTM15+ / GMT   /   Solar System Scope";
+    constexpr Text imagery = "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH";
+    constexpr Text sentinel = "(Contains modified Copernicus Sentinel data 2016 & 2017)";
+    constexpr Text swiss = "SWISSIMAGE + terrain (c) swisstopo / Mapterhorn";
+    constexpr Text tiles = "Terrain Tiles / Mapzen";
+    constexpr Color ink{0.99f, 1.f, 1.f, .94f};
     constexpr float em = 11.5f;
-    const auto text = std::string(source) + " " + std::string(dataset);
-    const Text extra = swiss ? "   /   SWISSIMAGE + terrain (c) swisstopo / Mapterhorn" : "";
-    const float w = measure(text, em, 0) + measure(extra, em, 0);
-    Color ink{0.99f, 1.f, 1.f, 0.92f};
-    if (width > w + 32) {
-        const float x = p.text((width - w) / 2, height - 9, source, em, ink);
-        float end = p.text(x + measure(" ", em, 0), height - 9, dataset, em, ink);
-        p.text(end, height - 9, extra, em, ink);
+    int lines = 0;
+    auto row = [&](Text a, Text b = {}, Text c = {}, Text separator = "   /   ") {
+        float length = measure(a, em, 0);
+        if (!b.empty())
+            length += measure(separator, em, 0) + measure(b, em, 0);
+        if (!c.empty())
+            length += measure(separator, em, 0) + measure(c, em, 0);
+        if (length > width - 28)
+            return false;
+        const float y = height - 9 - 14 * lines++;
+        float end = p.text((width - length) * .5f, y, a, em, ink);
+        for (Text part : {b, c})
+            if (!part.empty()) {
+                end = p.text(end, y, separator, em, ink);
+                end = p.text(end, y, part, em, ink);
+            }
+        return true;
+    };
+    const bool useRegional = s.altitudeM < 420000. || (s.resident > 0 && s.altitudeM < 4500000.);
+    if (!useRegional) {
+        row(earth);
     } else {
-        if (swiss) {
-            p.text((width - measure(extra, em, 0)) / 2, height - 9, extra, em, ink);
-            height -= 14;
+        const Text relief = s.streaming ? tiles : Text{};
+        const Text local = s.swiss ? swiss : Text{};
+        if (!row(earth, relief, local)) {
+            row(earth);
+            row(s.swiss ? local : relief, s.swiss ? relief : Text{});
         }
-        p.text((width - measure(source, em, 0)) / 2, height - 23, source, em, ink);
-        p.text((width - measure(dataset, em, 0)) / 2, height - 9, dataset, em, ink);
+        if (!row(imagery, sentinel, {}, " ")) {
+            row(sentinel);
+            row(imagery);
+        }
     }
+    return lines;
 }
 
+std::string solarTime(double hour) {
+    const int t = (int(std::lround(std::fmod(hour, 24.) * 60.)) + 1440) % 1440;
+    return format("%02d:%02d", t / 60, t % 60);
+}
 void brand(Painter& p, const HudStats& s, float margin, bool compact) {
     p.quad(margin - 2, margin - 5, 44, 44, lime, lime, 1, 385, 126, 126);
     const float x = margin + 54;
     float at = p.text(x, margin + 12, "FROG ENGINE", 15, white, 1.45f);
     if (!compact) {
+        constexpr Text views[] = {"EARTH",         "EIGER",     "ALETSCH GLACIER", "STRATOSPHERE",
+                                  "ALPINE SUNSET", "EARTH",     "SWISS ALPS",      "SWITZERLAND TO MILAN",
+                                  "NIGHT LIGHTS",  "MOUNT FUJI"};
+        const int route = s.autoplay && s.view > 0 && s.view < int(std::size(views)) ? s.view : 0;
         at = p.text(at + 11, margin + 12, "/", 14, rule);
-        p.text(at + 12, margin + 12, "SWISS ALPS", 13, mist, 1.15f);
+        p.text(at + 12, margin + 12, views[route], 13, mist, 1.15f);
     }
     const auto position =
         format("%.4f%c %c   %.4f%c %c", std::abs(s.latitude), degree, s.latitude < 0 ? 'S' : 'N',
                std::abs(s.longitude), degree, s.longitude < 0 ? 'W' : 'E');
-    p.text(x, margin + 34, position, 13, mist, 0.18f);
+    at = p.text(x, margin + 34, position, 13, mist, .18f);
+    if (!s.globe && !compact) {
+        at = p.text(at + 10, margin + 34, "/", 13, rule);
+        at = p.text(at + 10, margin + 34, solarTime(s.localHour), 13, white);
+        p.text(at + 6, margin + 34, "SOLAR", 10, mist, .7f);
+    }
+    if (!s.help && s.destination && !s.debug && s.clouds && !s.search) {
+        auto name = Text(s.destination->name);
+        while (measure(name, 13, .18f) > 235)
+            name.remove_suffix(1);
+        p.text(x, margin + 55, name, 13, lime, .18f);
+    } else if (!s.help && (s.debug || !s.clouds)) {
+        Text label = s.debug == 1   ? "MESH LEVELS"
+                     : s.debug == 2 ? "BARE TERRAIN"
+                     : s.debug == 3 ? "TILE LEVELS"
+                                    : "";
+        float right = p.text(x, margin + 55, label, 11, lime, 1.f);
+        if (!s.clouds)
+            p.text(right + (s.debug ? 12 : 0), margin + 55, "CLOUDS OFF", 11, mist, 1.f);
+    }
 }
 
 void performance(Painter& p, const HudStats& s, float x, float y, bool compact) {
@@ -149,93 +207,218 @@ void performance(Painter& p, const HudStats& s, float x, float y, bool compact) 
     p.right(x - 32, y + 27, s.fps > 0 ? format("%.0f", s.fps) : "--", 28, white);
 }
 
-void instruments(Painter& p, const HudStats& s, float x, float y) {
-    int heading = int(std::round(std::fmod(s.headingDeg, 360.0)) + 360) % 360;
-    constexpr Text compass[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-    auto reading = [&](float offset, Text label, Text value, Text unit) {
-        p.text(x + offset, y - 29, label, 11, mist, 1.35f);
-        const float end = p.text(x + offset, y, value, 23, white);
-        p.text(end + 5, y, unit, 13, mist);
-    };
-    reading(0, "ALTITUDE", format("%.0f", s.altitudeM), "m");
-    reading(124, "SPEED", format("%.0f", s.speedMps), "m/s");
-    reading(237, "HEADING", format("%03d%c", heading, degree), compass[((heading + 22) / 45) % 8]);
+void streaming(Painter& p, const HudStats& s, float x, float y, bool compact) {
+    if (s.destination && !s.traveling && s.altitudeM > s.destination->target.alt * 1.01 && !s.online &&
+        !s.help && !s.debug) {
+        p.right(x, y, "OFFLINE    REGIONAL MAP", 11.5f, mist, .48f);
+        return;
+    }
+    if (s.help || (!s.wanted && s.debug != 3))
+        return;
+    if (!s.streaming) {
+        p.right(x, y, "STREAMING OFF", 11, mist, .75f);
+        return;
+    }
+    const char* mode = s.online ? "ONLINE" : "OFFLINE";
+    const auto status = s.wanted ? format("%s    %d/%d TILES    Z%d", mode, s.matched, s.wanted, s.zoom)
+                                 : format("%s    BASE MAP", mode);
+    p.right(x, y, status, 11.5f, mist, .48f);
+    if (s.debug == 3) {
+        p.right(x, y + 18,
+                format("CACHE %d/%d    QUEUE %d    UP %d    ERR %llu", s.resident, capacity, s.queued,
+                       s.uploads, static_cast<unsigned long long>(s.failures)),
+                compact ? 10.5f : 11.5f, mist, .36f);
+    }
 }
 
-void controls(Painter& p, float x, float y) {
-    struct Row {
-        Text key, action;
+void instruments(Painter& p, const HudStats& s, float x, float y, bool narrow) {
+    auto reading = [&](float offset, Text label, Text value, Text unit = {}) {
+        p.text(x + offset, y - 29, label, 11, mist, 1.35f);
+        const float end = p.text(x + offset, y, value, 23, white);
+        if (!unit.empty())
+            p.text(end + 5, y, unit, 13, mist);
     };
-    constexpr Row rows[] = {{"W / S", "Forward / back"},
-                            {"A / D", "Left / right"},
-                            {"Q / E", "Down / up"},
-                            {"Drag", "Look around"},
-                            {"Wheel", "Speed / orbit zoom"},
-                            {"Shift", "Boost"},
-                            {"1 - 4", "Camera presets"},
-                            {"+ / -", "Zoom in / out"},
-                            {"Space", "Toggle autoplay"},
-                            {"O", "Toggle terrain orbit"},
-                            {"2x click", "Orbit this point"},
-                            {"L", "Level of detail"},
-                            {"[ / ]", "Time - / + 15 min"},
-                            {"T", "Solar cycle"},
-                            {"F12", "Screenshot"},
-                            {"Tab", "Toggle HUD"},
-                            {"Esc", "Quit"}};
-    constexpr float line = 19, width = 276;
-    constexpr float height = 68 + line * (sizeof(rows) / sizeof(rows[0]));
-    y -= height;
+    if (s.altitudeM >= 10000.)
+        reading(0, "ALTITUDE", format(s.altitudeM >= 100000. ? "%.0f" : "%.1f", s.altitudeM * .001), "km");
+    else
+        reading(0, "ALTITUDE", format("%.0f", s.altitudeM), "m");
+    if (s.globe) {
+        reading(129, "SOLAR TIME", solarTime(s.localHour));
+        return;
+    }
+    if (s.speedMps >= 10000.)
+        reading(129, "SPEED", format(s.speedMps >= 100000. ? "%.0f" : "%.1f", s.speedMps * .001), "km/s");
+    else
+        reading(129, "SPEED", format("%.0f", s.speedMps), "m/s");
+    if (!narrow) {
+        int heading = int(std::round(std::fmod(s.headingDeg, 360.)) + 360) % 360;
+        constexpr Text compass[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        reading(267, "HEADING", format("%03d%c", heading, degree), compass[((heading + 22) / 45) % 8]);
+    }
+}
+
+void keyHint(Painter& p, float x, float y, Text key, Text action, Color ink) {
+    p.box(x, y - 16, 22, 22, ink);
+    p.centered(x + 11, y, key, 13, {.012f, .024f, .036f, 1.f});
+    p.text(x + 31, y, action, 14, white);
+}
+
+void controls(Painter& p, float x, float bottom, float available) {
+    struct Row {
+        Text key, action, other, second;
+    };
+    constexpr Row rows[] = {{"1 - 4", "Alpine flights", "Drag", "Pan globe / look"},
+                            {"5", "Earth from space", "Right drag", "Tilt globe"},
+                            {"6", "Dive to the Alps", "Wheel", "Zoom / flight speed"},
+                            {"7", "Fly to Milan", "2x click", "Focus on terrain"},
+                            {"8", "Night lights", "G", "Globe above you"},
+                            {"9", "Circle Mount Fuji", "Ctrl drag", "Tilt globe"},
+                            {"Space", "Play / pause", "O", "Orbit terrain"},
+                            {"T", "Day cycle", "W / S", "Forward / back"},
+                            {"[ / ]", "Time +/- 15 min", "A / D", "Move sideways"},
+                            {"C", "Clouds", "Q / E", "Down / up"},
+                            {"L", "Terrain overlays", "Shift", "Boost"},
+                            {"F", "Find a place", "Enter", "Fly to selection"},
+                            {"F12", "Screenshot", "+ / -", "Field of view"},
+                            {"Tab", "Instruments", "Esc", "Quit"}};
+    constexpr float line = 20, height = 66 + line * std::size(rows);
+    const float width = std::min(544.f, available);
+    const float top = bottom - height;
     x -= width;
-    p.box(x, y, width, height, {0.006f, 0.013f, 0.023f, 0.94f});
-    p.box(x, y, width, 2, lime);
-    p.text(x + 19, y + 29, "FLIGHT CONTROLS", 12, white, 1.25f);
-    p.box(x + 19, y + 43, width - 38, 1, {0.65f, 0.83f, 0.95f, 0.25f});
-    y += 67;
-    for (auto row : rows) {
-        p.text(x + 19, y, row.key, 13, lime);
-        p.text(x + 100, y, row.action, 13, white);
+    p.box(x, top, width, height, {.006f, .013f, .023f, .94f});
+    p.box(x, top, width, 2, lime);
+    const float left = x + 18, right = x + width * .5f + 11;
+    p.text(left, top + 28, "VIEWS & WORLD", 12, white, 1.25f);
+    p.text(right, top + 28, "NAVIGATION", 12, white, 1.25f);
+    p.box(x + 18, top + 42, width - 36, 1, {.65f, .83f, .95f, .25f});
+    float y = top + 64;
+    for (auto r : rows) {
+        p.text(left, y, r.key, 13, lime);
+        p.text(left + 69, y, r.action, 13, white);
+        p.text(right, y, r.other, 13, lime);
+        p.text(right + 84, y, r.second, 13, white);
         y += line;
     }
 }
 
+float hudScale(float w, float h) {
+    return std::min({w / 540, h / 510, std::max(1.f, std::min(w / 1440, h / 900))});
+}
+struct Panel {
+    float x, y, width;
+    static constexpr float height = 310, rows = 105, line = 32;
+    Panel(float w, float h) : x(std::max(16.f, (w - 552.f) * .5f)), y((h - height) * .5f), width(w - 2 * x) {}
+};
+void findPlace(Painter& p, float width, float height, const Places& search) {
+    Panel panel(width, height);
+    auto x = panel.x, y = panel.y, w = panel.width;
+    p.box(0, 0, width, height, {.001f, .003f, .005f, .2f});
+    p.box(x, y, w, Panel::height, {.006f, .013f, .023f, .97f});
+    p.box(x, y, w, 2, lime);
+    p.text(x + 20, y + 27, "FLY TO", 12, lime, 1.6f);
+    p.right(x + w - 20, y + 27, "ESC    Close", 12, mist);
+    auto text = search.text();
+    while (measure(text, 19, 0) > w - 62)
+        text.remove_prefix(1);
+    if (text.empty())
+        p.text(x + 25, y + 61, "City, landmark or latitude, longitude", 18, {.53f, .64f, .72f, .85f});
+    float caret = p.text(x + 20, y + 61, text, 19, white);
+    p.box(caret + 1, y + 43, 1.5f, 22, lime);
+    p.box(x + 20, y + 74, w - 40, 1, rule);
+    p.text(x + 20, y + 96, text.empty() ? "FEATURED" : "MATCHES", 10.5f, mist, 1.4f);
+    p.right(x + w - 20, y + 96, "LATITUDE        LONGITUDE", 10.5f, mist, .55f);
+    if (search.results().empty()) {
+        p.centered(x + w / 2, y + 170, "No match found", 16, white);
+        p.centered(x + w / 2, y + 198, "Try a city name or decimal coordinates like 46.58, 8.01", 13, mist);
+    }
+    int row = 0;
+    for (const Place& place : search.results()) {
+        float top = y + Panel::rows + row * Panel::line;
+        bool selected = search.index() == row;
+        if (selected) {
+            p.box(x + 10, top, w - 20, Panel::line, {.064f, .133f, .102f, 1});
+            p.box(x + 10, top, 2, Panel::line, lime);
+        }
+        Text name = place.name, region = place.region;
+        while (measure(name, 15, 0) > w - 240)
+            name.remove_suffix(1);
+        float right = p.text(x + 20, top + 21, name, 15, selected ? lime : white);
+        if (right + 12 + measure(region, 12, 0) < x + w - 194)
+            p.text(right + 12, top + 21, region, 12, mist);
+        const auto& at = place.target;
+        p.right(x + w - 112, top + 21, format("%.4f%c %c", std::abs(at.lat), degree, at.lat < 0 ? 'S' : 'N'),
+                12, mist);
+        p.right(x + w - 20, top + 21, format("%.4f%c %c", std::abs(at.lon), degree, at.lon < 0 ? 'W' : 'E'),
+                12, mist);
+        ++row;
+    }
+    p.box(x + 20, y + 276, w - 40, 1, {.4f, .46f, .51f, .42f});
+    p.text(x + 20, y + 297, "Up / Down   Select", 12, mist);
+    p.right(x + w - 20, y + 297, "Enter   Daylight      Shift + Enter   Keep sun", 12, mist);
+}
 } // namespace
+
+int searchRow(float w, float h, float x, float y) {
+    float scale = hudScale(w, h);
+    if (scale <= 0.)
+        return -1;
+    Panel panel(w / scale, h / scale);
+    if (x / scale < panel.x || x / scale > panel.x + panel.width)
+        return -1;
+    return int(std::floor((y / scale - panel.y - Panel::rows) / Panel::line));
+}
 
 std::vector<HudVertex> makeHud(const HudStats& s) {
     if (!s.width || !s.height)
         return {};
     const float w = float(s.width), h = float(s.height);
-    const float scale = std::min({w / 540, h / 540, std::max(1.f, std::min(w / 1440, h / 900))});
+    const float scale = hudScale(w, h);
     const float width = w / scale, height = h / scale;
-    const bool compact = width < 750;
+    const bool compact = width < 810;
     const float margin = compact ? 18.f : 30.f;
     const float right = width - margin;
-    const float bottom = height - (compact ? 52 : 44);
-
     Painter p{{}, scale};
-    p.vertices.reserve(s.creditsOnly ? 1000 : s.help ? 3800 : 2300);
+    p.vertices.reserve(s.creditsOnly ? 1700 : s.help ? 5400 : 3100);
     if (!s.creditsOnly) {
-        p.quad(0, 0, width, 132, {0.006f, 0.012f, 0.024f, 0.57f}, clear);
-        p.quad(0, height - 156, width, 156, clear, {0.006f, 0.012f, 0.024f, 0.70f});
+        p.quad(0, 0, width, 145, {.006f, .012f, .024f, .60f}, clear);
+        p.quad(0, height - 175, width, 175, clear, {.006f, .012f, .024f, .75f});
+    }
+    int lines = attribution(p, width, height, s);
+    if (!s.creditsOnly) {
+        // At small window heights leave the silhouette of the globe clear.
+        const float bottom = height - (lines == 1 && height < 650 ? 39 : 42 + 14 * (std::max(2, lines) - 1));
         brand(p, s, margin, compact);
         performance(p, s, right, margin, compact);
-        instruments(p, s, margin, bottom);
+        streaming(p, s, right, margin + 55, compact);
+        instruments(p, s, margin, bottom, width < 590);
         if (!compact) {
             p.right(right - 132, bottom - 9,
-                    s.autoplay ? "AUTOPLAY"
-                    : s.orbit  ? "ORBIT"
-                               : "FREE FLIGHT",
+                    s.traveling  ? "FLYING TO"
+                    : s.globe    ? "GLOBE"
+                    : s.autoplay ? "AUTOPLAY"
+                    : s.orbit    ? "ORBIT"
+                                 : "FREE FLIGHT",
                     12, lime, 1.25f);
             p.box(right - 113, bottom - 23, 1, 18, rule);
         }
-        p.box(right - 92, bottom - 25, 22, 22, mist);
-        p.text(right - 86, bottom - 9, "H", 13, {0.012f, 0.024f, 0.036f, 1.f});
-        p.text(right - 61, bottom - 9, s.help ? "Close" : "Controls", 14, white);
-        if (s.help)
-            controls(p, right, bottom - 48);
+        keyHint(p, right - 92, bottom - 9, "H", s.help ? "Close" : "Controls", mist);
+        if (s.search) {
+            findPlace(p, width, height, *s.search);
+        } else if (s.help) {
+            controls(p, right, bottom - 47, width - 2 * margin);
+        } else if (s.globe && s.altitudeM >= 420000.) {
+            const float start = width >= 1040  ? width * .5f - 190
+                                : width >= 720 ? width * .5f - 134
+                                               : width * .5f;
+            keyHint(p, start, bottom - 9, "6", "Dive to the Alps", lime);
+            if (width >= 720)
+                keyHint(p, start + 158, bottom - 9, "7", "Fly to Milan", lime);
+            if (width >= 1040)
+                keyHint(p, start + 288, bottom - 9, "F", "Find a place", mist);
+        } else if (s.globe && width >= 760) {
+            keyHint(p, width * .5f - 43, bottom - 9, "F", "Find a place", lime);
+        }
     }
-    attribution(p, width, height, s.swiss);
     return std::move(p.vertices);
 }
-
 } // namespace frog

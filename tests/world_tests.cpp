@@ -12,33 +12,41 @@ void require(bool ok, const char* name) {
     if (!ok)
         throw std::runtime_error(name);
 }
-double dot(Vec3 a, Vec3 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
 void checkChart() {
     auto p = position(46.5775, 8.005, 3954);
-    require(std::abs(latitude(p.z) - 46.5775) < 1e-10 && std::abs(longitude(p.x) - 8.005) < 1e-10,
-            "coordinate round trip");
-    require(p.x > 0 && p.z < 0, "east and north");
+    require(length(fromChart(chart(geographic(p))) - p) < 1.e-7, "local chart round trip");
+    for (double lat : {-90., -89.999, 0., 46., 90.})
+        for (double lon : {-180., -.01, 0., 123., 179.999, 180.})
+            for (double altitude : {-50., 4500., 18000000., maxAltitude}) {
+                auto point = position(lat, lon, altitude);
+                auto g = geographic(point);
+                require(std::abs(g.lat - lat) < 1.e-9 && std::abs(g.alt - altitude) < 1.e-6,
+                        "ECEF latitude and altitude");
+                require(length(position(g.lat, g.lon, g.alt) - point) < 1.e-6, "ECEF coordinate round trip");
+                auto b = tangent(g);
+                Vec3 axis{3., 4., -5.};
+                require(length(b.local(b.world(axis)) - axis) < 1.e-10, "orthonormal local frame");
+            }
     std::vector<uint16_t> heights(resolution * resolution, 500);
     const int c = resolution / 2;
     heights[c * resolution + c] = 1300;
     require(elevation(heights, 0, 0) == 700, "bilinear cell centre");
     require(elevation(heights, extent / resolution / 2, extent / resolution / 2) == 1300, "texel centre");
     require(elevation(heights, extent, -extent) == 500, "sample clamping");
-    Camera cam{};
+    Camera cam{fromChart({0., 0., 0.})};
     cam.constrain({heights, {}});
-    require(cam.eye.y > 716 && cam.eye.y < 1316, "nearby terrain clearance");
-    cam.eye = {-1e6, 1e6, 1e6};
+    require(geographic(cam.eye).alt > 716 && geographic(cam.eye).alt < 1316, "nearby terrain clearance");
+    cam.eye = position(-44., 179.5, 82e6);
     cam.constrain({heights, {}});
-    require(cam.eye.x == -flightBound && cam.eye.y == 36000 && cam.eye.z == flightBound, "flight limits");
+    require(std::abs(geographic(cam.eye).alt - maxAltitude) < 1e-6 &&
+                std::abs(geographic(cam.eye).lon - 179.5) < 1e-9,
+            "flight limits");
 }
 
 void checkOrbit() {
     std::vector<uint16_t> h(resolution * resolution, 1000);
     Terrain terrain{h, {}};
-    Camera cam{{420, 4500, -170}, .06, -35 * rad};
+    Camera cam{fromChart({420, 4500, -170}), .06, -35 * rad};
     auto initial = cam;
     auto orbit = Orbit::pick(cam, terrain, 0, 0, 1.6);
     require(orbit.has_value(), "centre ray hits terrain");
@@ -50,11 +58,11 @@ void checkOrbit() {
     orbit->apply(cam, terrain, .15);
     require(orbit->range < 5000 && orbit->range > orbit->goal, "smooth dolly");
     auto target = orbit->focus - cam.eye;
-    target.y -= (target.x * target.x + target.z * target.z) / (2 * radius);
+
     require(length(unit(target) - cam.forward()) < 1e-7, "pivot stays centred");
     orbit->scroll(100);
     orbit->apply(cam, terrain, 10.);
-    require(cam.eye.y >= 1016 && orbit->range >= 30, "zoom limits");
+    require(geographic(cam.eye).alt >= 1015.999 && orbit->range >= 30, "zoom limits");
     auto right = Orbit::pick(initial, terrain, .5, .6, 1.6);
     require(right && dot(right->focus - initial.eye, initial.right()) > 0, "off-axis screen ray");
     cam.pitch = 45 * rad;
@@ -71,7 +79,7 @@ void checkMesh() {
     // touches the exact lattice of the adjacent parent, across zero as well.
     Camera cam{};
     for (double pos : {-22222.125, -1., 0., 302.125, 43999.25}) {
-        cam.eye = {pos, 16000, -pos};
+        cam.eye = fromChart({pos, 16000, -pos});
         auto f = frameOf(cam, 1440, 900, 0, 12, 1, 0);
         for (int k = 0; k < levels - 1; ++k) {
             const double step = finestStep * (1 << k);
@@ -92,8 +100,52 @@ void checkMesh() {
     }
 }
 
+void checkGlobe() {
+    for (double alt : {3500., 180000., 16000000.})
+        for (double lon : {-179.99, 15., 180.}) {
+            Camera cam{position(35., lon, alt), 0., -90 * rad, 44 * rad};
+            Globe globe(cam);
+            globe.zoom(cam, {}, .20, -.1, 1.5, 5.);
+            require(globe.anchor.has_value(), "pick on the visible disc");
+            Vec3 point = position(globe.anchor->lat, globe.anchor->lon, globe.anchor->alt);
+            for (int i = 0; i < 80; ++i) {
+                globe.apply(cam, {}, 1. / 60.);
+                require(length(unit(point - cam.eye) - cam.ray(.20, -.1, 1.5)) < .000001,
+                        "stationary zoom anchor");
+            }
+            require(geographic(cam.eye).alt < alt * .5, "zoom changes altitude");
+            globe.move(-.15, .15, 1.5);
+            globe.apply(cam, {}, .016);
+            require(length(unit(point - cam.eye) - cam.ray(-.15, .15, 1.5)) < .000001,
+                    "stationary drag anchor");
+        }
+    auto map = tour(5, 0);
+    require(!Orbit::pick(map, {}, .93, .93, 1.5), "space miss");
+    require(visiblePatches(frameOf(map, 1080, 720, 0, 15, 1, 0)).empty(), "no microgeometry from space");
+    require(length(tour(6, .00001).eye - map.eye) < .01, "descent starts at globe");
+    auto finish = tour(6, descentSeconds - .00001);
+    auto eiger = tour(1, 0);
+    require(length(finish.eye - eiger.eye) < .01 && length(finish.forward() - eiger.forward()) < 1.e-6,
+            "continuous final approach");
+    auto prev = tour(6, 0);
+    for (int i = 1; i <= int(descentSeconds * 60); ++i) {
+        auto cam = tour(6, i / 60.);
+        require(length(cam.forward() - prev.forward()) < .02, "smooth viewing direction");
+        require(length(cam.up() - prev.up()) < .02, "smooth camera roll");
+        prev = cam;
+    }
+    auto milan = geographic(tour(7, traverseSeconds).eye);
+    require(milan.lat < 45.5 && milan.lon > 9.2, "flight beyond Alpine coverage");
+    std::vector<uint16_t> dem(demWidth * demWidth / 2, 400);
+    for (int i = 0; i < demWidth / 2; ++i)
+        dem[i * demWidth] = 800;
+    require(globalHeight(dem, {0., -180., 0.}) == 600 && globalHeight(dem, {0., 180., 0.}) == 600,
+            "wrap seam");
+    require(globalHeight(dem, {90., 22., 0.}) == 400 && globalHeight(dem, {-90., 22., 0.}) == 400,
+            "pole clamp");
+}
 void checkTours() {
-    for (int landmark = 1; landmark <= 4; ++landmark) {
+    for (int landmark : {1, 2, 3, 4, 9}) {
         require(length(tour(landmark, 0).eye - tour(landmark, 180).eye) < 1e-8, "continuous loop");
         for (int s = 0; s < 180; s += 3) {
             auto camera = tour(landmark, s);
@@ -105,12 +157,13 @@ void checkTours() {
             require(std::abs(length(dir) - 1) < 1e-10 && std::abs(dot(dir, camera.up())) < 1e-10 &&
                         std::abs(dot(dir, camera.right())) < 1e-10,
                     "orthogonal view axes");
+            dir = tangent(geographic(camera.eye)).local(dir);
             const auto& m = f.viewProj;
             auto depth = [&](double z) {
                 return (m[2] * dir.x + m[6] * dir.y + m[10] * dir.z + m[14] / z) /
                        (m[3] * dir.x + m[7] * dir.y + m[11] * dir.z);
             };
-            require(std::abs(depth(.5) - 1) < 1e-6 && std::abs(depth(450000)) < 1e-10,
+            require(std::abs(depth(.5) - 1) < 1e-6 && std::abs(depth(75000000)) < 1e-10,
                     "reversed Z endpoints");
             require(std::abs(length(sunlight(s / 10.)) - 1) < 1e-10, "solar direction");
         }
@@ -123,5 +176,6 @@ int main() {
     checkMesh();
     checkOrbit();
     checkTours();
+    checkGlobe();
     std::cout << "World checks passed\n";
 }

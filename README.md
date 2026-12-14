@@ -1,73 +1,118 @@
 # Frog Engine
 
-Fly through the Bernese Alps, orbit a peak and export repeatable shots with the same C++20 and Vulkan 1.3 renderer. Checkpoint 1 runs offline once its two terrain layers have been prepared.
+Explore Earth, descend from orbit into the Bernese Alps and fly into Italy in one continuous world. Checkpoint 2 uses C++20, SDL3 and Vulkan 1.3. The globe, free camera, terrain orbits, scripted flights and offscreen captures all use the same renderer.
 
-**On the prepared Mac**, double-click `build/Frog Engine.app` or run `./run.sh` from this directory. The camera starts over Grindelwald looking toward the Eiger. Try double-clicking the rock face, dragging to rotate around it and scrolling closer. Press **W** to take over the camera or **4** to fly into the sunset.
+## Start here
+
+- **Mac** — Double-click `build/Frog Engine.app` or run `./run.sh` in a prepared checkout.
+- **Windows x64** — Extract the whole `Windows-x64.zip` folder and start `frog.exe`. The machine needs a Vulkan 1.3 driver. Double-click `Run diagnostics.cmd` for local captures and timing logs.
+- **Linux x64** — Extract `Linux-x64.tar.gz` and run `./Linux-x64/run.sh`. Install the [runtime dependencies](tools/linux.md#run-on-a-linux-machine) on the target machine.
+
+Try **6** for the 32-second descent, **7** to follow the lakes into Milan and **9** for a circuit of Mount Fuji. Press **5** to return to space. Drag to move the globe and zoom with the wheel or trackpad. Right-drag to tilt into an orbit, then press **G** to look straight down again.
+
+Press **F** to find a city or paste coordinates such as `35.361, 138.727`. Use the arrows to choose a result. Press **Enter** to fly there in daylight or **Shift+Enter** to keep the sun fixed. Try `London, Canada` to narrow a search by country. The [local index](tools/places.md) covers 7,342 cities and towns plus five featured landmarks.
+
+Interactive sessions request visible imagery and elevation tiles from EOX and AWS over HTTPS. The providers receive tile coordinates. Search text stays on the device. Use `./run.sh --offline` or `frog.exe --offline` for a completely local session. The packaged globe, Swiss layers, 445 starter tiles and previously cached tiles remain available. An offline search with no nearby detail stops at a regional scale.
 
 ## Controls
 
 | Input | Effect |
 |---|---|
-| 1 / 2 / 3 / 4 | Start the Eiger, Aletsch Glacier, stratosphere or sunset route |
-| Space | Pause the route or return to its current position |
-| Drag, W/S, A/D, Q/E | Look around, move forward/back, strafe, descend/climb |
-| Scroll, Shift | Set free-flight speed, hold for 6× boost |
-| Double-click terrain | Orbit the selected point. Drag to rotate and scroll to change distance |
-| O | Enter orbit at screen centre or leave orbit. Movement keys also release the target |
+| 1 / 2 / 3 / 4 | Eiger, Aletsch Glacier, stratosphere, Alpine sunset |
+| 5 / 6 / 7 | Interactive globe, orbit to Eiger, Switzerland to Milan |
+| 8 / 9 | Europe at night, Mount Fuji |
+| Space | Pause or resume the active route. From view 5, start the descent |
+| Drag, wheel or pinch | Move the globe and zoom around the cursor |
+| Double-click on the globe | Centre the chosen point and move closer |
+| Right drag or Ctrl+drag on the globe | Tilt into orbit. Drag to rotate, scroll to change distance |
+| G / O | Look down from the current position, toggle orbit around the terrain |
+| Double-click while flying | Orbit the selected terrain point |
+| W / S, A / D, Q / E | Take over the camera. Move forward/back, sideways, down/up |
+| Drag and scroll in free flight | Look around and change speed. Hold Shift for 6× boost |
+| F | Find a place. Click or press Enter to fly. Esc closes the panel |
 | + / − | Narrow or widen the vertical field of view |
-| [ / ], T | Step local solar time by 15 minutes, toggle a daylight cycle |
-| L | Cycle through terrain detail levels in colour, untextured relief and imagery |
-| H, Tab | Show controls, toggle instruments |
-| F12 | Save a PNG in `~/Pictures/Frog Engine` in the Mac app or `captures/` during development |
-| Esc | Quit |
+| [ / ], T | Move the sun by 15 minutes, toggle the day cycle |
+| C / L | Toggle clouds, cycle through mesh levels, bare relief, tile levels and normal imagery |
+| H / Tab | Toggle controls, toggle instruments |
+| F12 | Save a PNG in `~/Pictures/Frog Engine` in the Mac app or `captures/` in other builds |
+| F5 / Esc | Reload compiled shaders, quit |
 
-## Build from a clean checkout
+## Build from source
 
-Use a C++20 compiler, CMake 3.24+, Ninja, SDL 3.4+, Vulkan 1.3 with `glslc`, curl and [uv](https://docs.astral.sh/uv/). Terrain files, the SDK and packaged builds are local outputs excluded from Git.
+Use a C++20 compiler, CMake 3.24+, Ninja, SDL 3.4+, a Vulkan 1.3 SDK with `glslc`, Python 3, curl and [uv](https://docs.astral.sh/uv/). The viewer uses WinHTTP on Windows and libcurl 7.66+ on macOS and Linux. Generated data, SDKs and packages stay out of Git.
 
 ### Apple Silicon
 
-This path has been exercised on macOS 26 using KosmicKrisp. With Xcode command line tools and Homebrew available, run the following from the checkout root. The SDK script downloads a pinned [LunarG SDK](https://vulkan.lunarg.com/doc/view/latest/mac/getting_started.html), checks its SHA-256 and runs the installer with `--accept-licenses` into `.build/sdk`. It requires no sudo. Review the terms before using it.
+With Xcode command line tools and Homebrew installed, run these commands from the checkout root. The SDK script checks a pinned LunarG download and runs its installer with `--accept-licenses` inside `.build/sdk`. Review the SDK terms before running it. The local build and app use KosmicKrisp for Vulkan on Metal.
 
 ```sh
 brew install cmake ninja sdl3 uv
 tools/sdk-mac.sh
-uv run tools/alps.py
-uv run tools/swiss.py
+uv run tools/planet.py
+python3 tools/places.py
 ./run.sh
 ```
 
-The [base terrain](tools/alps.md) is required. The [Swiss inset](tools/swiss.md) is optional and adds considerable detail near the Eiger and glacier. Both converters cache downloads under `.build/` and accept `--verify` and `--offline`.
+Only the [global maps](tools/planet.md) are required to launch. To match the packaged flights, also prepare the following optional layers. The terrain tools cache downloads and support `--verify`.
 
-`./run.sh` configures Ninja on its first run and builds changed sources and shaders thereafter. The default uses precompiled headers for incremental builds. Set `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` when configuring to keep the build directory small. In a running development build, use `cmake --build .build/release --target shaders` followed by **F5** to reload SPIR-V. Make a self-contained, ad-hoc signed development app with `./run.sh --help && tools/bundle-mac.sh`. The bundle includes a snapshot of the data and shaders. Repackage after changes.
+```sh
+uv run tools/alps.py
+uv run tools/swiss.py
+uv run tools/starter.py
+./run.sh --view 6 --offline
+```
 
-### Windows and Linux
+The [Alpine chart](tools/alps.md) covers 128 km square at 31.25 m per texel. The [Swiss inset](tools/swiss.md) adds 6 m sampling over 24.576 km square. The [starter set](tools/starter.md) adds about 49.6 MiB of compressed tiles for the descent, Lombardy and Fuji.
 
-The same executable targets desktop Vulkan with dynamic rendering. These builds still need hardware testing. Use a Vulkan SDK, SDL3 with its CMake package, a Ninja-compatible compiler environment and a current GPU driver. Prepare the data with the two uv commands above. Make sure SDL3 is on the runtime library path.
+`./run.sh` incrementally builds the executable and shaders. During a session, run `cmake --build .build/release --target shaders` and press **F5**. Set `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` when configuring a smaller build directory.
+
+### Desktop packages from the Mac
+
+```sh
+./run.sh --help
+tools/bundle-mac.sh
+python3 tools/windows.py --zip
+python3 tools/linux.py --tar
+```
+
+The Mac app is ad-hoc signed for local development. The [Windows](tools/windows.md) and [Linux](tools/linux.md) helpers cache pinned cross-compilers and headers under `.build`, audit binary imports and validate SPIR-V. Each package takes a snapshot of the generated data and shaders. Rerun the corresponding helper after changes. Hardware and driver checks must run on the target platform.
+
+For native desktop builds use a Vulkan SDK and SDL3 with its CMake package. On Linux install the libcurl development package. Set `CMAKE_PREFIX_PATH` if SDL3 is outside the default search paths. On Windows put `SDL3.dll` beside `frog.exe` or on the runtime path.
 
 ```sh
 cmake -S . -B .build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/release
-.build/release/frog --view 2
+.build/release/frog --view 5
 ```
-
-On Windows the executable is `.build/release/frog.exe`. Set `CMAKE_PREFIX_PATH` to your SDL3 installation if CMake cannot find it.
 
 ## Capture and measure
 
 ```sh
-./run.sh --view 1 --orbit --retina
-./run.sh --view 4 --time 3 --clean --size 2560x1440 --still captures/sunset.png
-./run.sh --at 46.64893 7.98104 3550 167 -4 --hour 17 --fov 55
-./run.sh --view 2 --clean --sequence captures/glacier --frames 120 --hz 60
-./run.sh --view 1 --size 1440x900 --frames 600
-./run.sh --view 3 --size 1920x1080 --bench 500 --clean
+./run.sh --view 6 --time 14 --size 1440x900 --frames 1200 --offline
+./run.sh --view 7 --time 54 --clean --size 2560x1440 --still captures/italy.png
+./run.sh --view 9 --clean --sequence captures/fuji --frames 120 --hz 60
+./run.sh --place "Tokyo" --stream --wait-tiles 30 --still captures/tokyo.png
+./run.sh --at 35.262 138.742 7100 -7 -18 --hour 15.5 --fov 55
+./run.sh --view 6 --size 1920x1080 --bench 1920 --clean
+./run.sh --view 7 --size 1920x1080 --bench 5040 --clean
 ```
 
-- `--at` takes latitude, longitude, altitude in metres above sea level, clockwise heading from north and pitch up in degrees. `--time` sets the route clock in seconds. Each route loops every 180 seconds. `--hour` sets midsummer solar time between 5 and 19.
-- `--still` and `--sequence` render offscreen. Sequence frame zero starts at the requested time. `--clean` hides instruments and keeps image credits. With FFmpeg and libx264 available, `tools/flyover.sh` renders a 20-second 1080p60 MP4 of all four routes to `build/Alpine flight.mp4`.
-- Window FPS measures frames submitted for presentation. The default enables vertical sync. Try `--no-vsync` to request an alternative presentation mode. `--retina` requests a high-density drawable. Check the actual target dimensions printed at launch.
-- `--bench` runs a fixed 60 Hz camera path offscreen after 24 warm-up frames. CPU time excludes fence and swapchain acquisition waits. GPU timestamps cover rendering on supported devices. TRI counts submitted terrain triangles. MEM counts engine-owned Vulkan allocations and excludes swapchain images, driver overhead and host terrain copies.
+- `--at` takes decimal latitude, longitude, metres above sea level, clockwise heading from north and pitch up in degrees. `--hour` sets the starting local solar time from 0 to 24. `--time` sets the route clock in seconds. Views 1–4, 8 and 9 loop every 180 seconds. View 6 joins view 1. View 7 stops at 84 seconds.
+- `--still`, `--sequence`, `--raw FILE.bgra` and `--bench` run offscreen. The camera advances by a fixed step for sequences. Frame zero starts at the requested time. `--clean` hides instruments and keeps credits. With FFmpeg and libx264 available, `python3 tools/planet-tour.py` renders `build/Planetary flight.mp4` at 1080p60. `tools/flyover.sh` renders the four original Alpine flights.
+- Offscreen runs default to offline mode. The first capture waits up to two seconds for local tiles. Benchmarks start immediately. Use `--wait-tiles SEC` to change the first-frame limit. Subsequent frames continue to load asynchronously. Fix the data and cache contents for comparisons. Tile arrival order can affect intermediate frames.
+- `--cache DIR` overrides the tile cache. Defaults are `~/Library/Caches/Frog Engine/tiles-v1` on Mac, `%LOCALAPPDATA%\Frog Engine\tiles-v1` on Windows and `$XDG_CACHE_HOME/frog-engine/tiles-v1` or `~/.cache/frog-engine/tiles-v1` on Linux. `--disk-mib 0` disables new writes. `--no-stream` disables all tile reads and requests. Use `--no-detail`, `--no-alps`, `--no-clouds` and `--no-cull` to isolate individual layers.
+- Window FPS measures submissions for presentation. VSync is on by default. `--no-vsync` requests an alternative present mode. `--retina` requests a high-density drawable. Check the actual size printed at launch.
+- `--bench` uses a fixed 60 Hz camera path after 24 warm-up frames. CPU work excludes fence and swapchain acquisition waits. GPU time uses hardware timestamps when available. TRI counts submitted terrain triangles. MEM counts engine-owned Vulkan allocations, excluding swapchain images, host terrain copies and driver overhead.
+
+## World and resource limits
+
+[Geodesy](src/geodesy.cpp) uses double-precision Earth-centred coordinates on a sphere of radius 6,371 km. [Navigation](src/navigation.cpp) supports terrain picking, collision clearance, free movement and a north-up globe. The camera can reach 44,000 km above sea level. [Flight](src/flight.cpp) handles the routes and great-circle moves.
+
+The [renderer](src/gpu.cpp) projects an analytical globe from space. Below 420 km, a camera-relative [terrain mesh](shaders/terrain.vert) blends into the globe with up to eleven nested levels, a reversed depth buffer and one indexed draw for visible patches. [Surface lighting](shaders/terrain.frag) combines imagery, elevation, slope shading and procedurally generated rock grain. The [atmosphere](shaders/atmosphere.glsl) includes a fixed June sun path, day and night, cloud cover and aerial perspective.
+
+[Tile selection](src/tiles.cpp) uses screen footprint, altitude and view direction to request up to 112 Web Mercator tiles at zoom levels 6–13. Two [I/O workers](src/tile_io.cpp) prioritise disk hits and cancel stale requests. Up to 32 decoded or in-flight tiles use a queue with a 12 MiB decoded-pixel limit. The resident cache has 160 slots, 60 MiB each on CPU and GPU. The viewer uploads at most three pairs per frame. Missing or rejected tiles leave a coarser layer visible. The writable disk budget defaults to 1 GiB. See the [tile format and limits](tools/tiles.md).
+
+The world uses a spherical approximation. Polar areas above about 85° use the resident maps. Source dates and survey heights differ. Shadows in the photos, static cloud coverage and coarse coastlines can remain visible. Detail depends on the source resolution and network coverage. The viewer has camera flight and surface clearance. Aircraft dynamics, procedural buildings, street-scale materials, live weather and calibrated sensor outputs are future work.
 
 ## Validation
 
@@ -76,18 +121,12 @@ source tools/vulkan-env.sh
 cmake --build .build/release
 ctest --test-dir .build/release --output-on-failure
 python3 tests/render.py --validation
+cmake --build .build/release --target interaction_tests
+.build/release/interaction_tests --validation
 ```
 
-The C++ tests cover chart coordinates, elevation interpolation, orbit picking, camera clearance, reversed depth, ring alignment and the four routes. The Python test runs the real renderer, compares nine culled views with complete meshes and checks fixed-step captures and the optional inset. Omit `--validation` if the Vulkan validation layer is unavailable. Use `--no-cull` to disable CPU patch rejection and `--no-detail` to test the base map.
-
-## Scope and next steps
-
-The current region covers 128 × 128 km centred on 46.55° N, 8° E. Its base grid is 31.25 m, with a 24.576 km square inset sampled at 6 m. Flight stays within 48 km of the centre on each horizontal axis and below 36 km altitude. The outer chart fades into an atmospheric horizon. A local equirectangular projection and curvature approximation are suitable for this region. Photographs retain baked shadows, and lighting and cloud cover are approximations.
-
-[World and camera code](src/world.cpp) uses doubles on the CPU. [Terrain vertices](shaders/terrain.vert) sample elevation on up to nine nested grid levels and morph onto coarser grids. [The Vulkan backend](src/gpu.cpp) submits the visible terrain patches in one indexed draw, fills uncovered sky pixels and composites the [instruments](src/hud.cpp). SDL3 handles the window, input and PNG output.
-
-The next scaling problem is replacing the two resident maps with streamed tiles and globe coordinates. Keep free flight, orbit and fixed-step capture as clients of the same world. Aircraft dynamics, individual buildings, ground-level materials, calibrated sensors and full-planet coverage are future work.
+The five C++ suites exercise world coordinates and projection, camera controls and search, tile I/O, selection and residency under eviction. The Python test compares culled and complete terrain renders, toggles layers and checks PNG and raw captures. The optional interaction test needs a desktop session and a Vulkan driver. It drives the actual SDL event loop in a hidden window, checks controls, search and resizing and writes screenshots to `.build/interaction`. Omit `--validation` if the Vulkan validation layer is unavailable. The opt-in `.build/release/tile_io_tests --live` checks a real download, cache repair and offline replay.
 
 ## Credits
 
-See [Copernicus GLO-30 and EOxCloudless 2016](tools/alps.md#source-credits) and [SWISSIMAGE and swissALTI3D via Mapterhorn](tools/swiss.md#data-credits) for data sources, transformations and notices. Retain the imagery attribution on exports. [Inter](data/hud-Inter-OFL.txt) supplies the HUD glyphs. Rebuild the atlas with `uv run tools/hud-atlas.py`. The engine code is [MIT licensed](LICENSE).
+See the [global maps](tools/planet.md#sources-and-credits), [EOxCloudless and Copernicus](tools/alps.md#source-credits), [Swiss imagery and heights](tools/swiss.md#data-credits), [Mapzen and regional terrain providers](tools/tiles.md#credits) and [Natural Earth](tools/places.md#source) for data provenance and notices. Retain image credits on exports. The packages include a `Credits` directory. [Inter](data/hud-Inter-OFL.txt) supplies the HUD glyphs. Rebuild the atlas with `uv run tools/hud-atlas.py`. The engine code is [MIT licensed](LICENSE).

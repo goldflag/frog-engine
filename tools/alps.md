@@ -1,6 +1,6 @@
 # Alpine terrain
 
-The demo uses an off-line square of the Bernese Alps. It covers about 47.126° N to 45.974° N and 7.163° E to 8.837° E, including the Eiger, Jungfrau and Aletsch Glacier. The engine can fly with just the two local files below.
+The regional chart adds a square of the Bernese Alps to the [global map](planet.md). It covers about 47.126° N to 45.974° N and 7.163° E to 8.837° E, including the Eiger, Jungfrau and Aletsch Glacier. The two files below are optional and improve the detail on views 1 through 7.
 
 ## Prepare or check the data
 

@@ -4,6 +4,8 @@
 #include <vector>
 
 namespace frog {
+class Places;
+struct Place;
 
 // Pixel coordinates from the upper left. RGB is linear, alpha is straight.
 struct HudVertex {
@@ -21,7 +23,17 @@ struct HudStats {
     std::uint64_t triangles{};
     double memoryMiB{}; // renderer allocations
     bool autoplay{}, help{}, creditsOnly{}, swiss{}, orbit{};
+    bool globe{}, streaming{}, online{};
+    int view{}, debug{}, resident{}, wanted{}, matched{}, zoom{}, queued{};
+    double localHour{}; // local solar time
+    int uploads{};
+    std::uint64_t failures{};
+    bool clouds{true};
+    const Places* search{};
+    bool traveling{};
+    const Place* destination{};
 };
+int searchRow(float width, float height, float x, float y);
 
 // Draw with a triangle list, SRC_ALPHA / ONE_MINUS_SRC_ALPHA, and data/hud.r8
 // as a linearly filtered R8_UNORM atlas on binding 3. All geometry is in pixels.
