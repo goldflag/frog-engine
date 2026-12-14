@@ -216,6 +216,12 @@ cmake --build .build/release
 - Window FPS measures submissions for presentation. VSync is on by default. `--no-vsync` requests an alternative present mode. `--retina` requests a high-density drawable. Check the actual size printed at launch.
 - `--bench` uses a fixed 60 Hz camera path after 24 warm-up frames. CPU work excludes fence and swapchain acquisition waits. GPU time uses hardware timestamps when available. Use `--trace FILE.csv` with a benchmark for frame times, position, altitude and terrain uploads. Trace output is written after the measurement. GPU fields are empty when timestamps are unavailable. TRI includes submitted terrain and main-pass objects. MEM counts engine-owned Vulkan allocations, excluding swapchain images, host terrain copies and driver overhead.
 
+### Compare local images
+
+The [comparison viewer](tools/comparisons.html) supports a draggable split, side-by-side views, zoom and a searchable grid. Run `python3 tools/comparisons.py INDEX.json --folder ALBUM` to build `ALBUM/index.html` from a local review collection. Open that page directly in a browser.
+
+The index is a JSON array. Each entry has a unique `id`, a `type` (`pair`, `view`, `change`, `sheet` or `ref`), `title`, `place`, `topic`, a descriptive `path` and a `show` filename. Add `photo` or `before` for a comparison, and `credit` and `url` for attribution. Keep the originals in `ALBUM/media` and matching JPEG thumbnails in `ALBUM/thumbnails`. For example, `media/a001.png` uses `thumbnails/a001.jpg`. The local review index, photographs and generated albums stay outside Git.
+
 ### Inspect the Bay flight
 
 After recording the chaptered movie with `python3 tools/planet-tour.py --bay`, run a separate benchmark with the same route and a 60 Hz camera clock. The final 12 seconds cover the downtown orbit. The [report generator](tools/flight_report.py) uses FFprobe and Python 3.
