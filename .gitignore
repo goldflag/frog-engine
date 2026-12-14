@@ -1,0 +1,12 @@
+.build/
+/build/
+/data/*.bin
+/data/*.tmp
+/data/*.raw
+/data/*.rgba
+/data/*.png
+/data/*.json
+/captures/
+.DS_Store
+__pycache__/
+compile_commands.json
