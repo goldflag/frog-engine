@@ -1,4 +1,5 @@
 #include "hud.hpp"
+#include "bay_flight.hpp"
 #include "places.hpp"
 #include "tiles.hpp"
 
@@ -123,12 +124,38 @@ int attribution(Painter& p, float width, float height, const HudStats& s) {
             }
         return true;
     };
+    constexpr Text crowns = "Canopy by Meta & WRI 2024, imagery (c) 2016 Maxar";
+    constexpr Text cover = "ESA WorldCover 2021";
+    bool forestCredits = s.forest || s.bay;
+    if (s.bay) {
+        constexpr Text streets = "(c) OpenStreetMap contributors / Overture Maps Foundation";
+        constexpr Text aerial = "USDA NAIP / USGS 3DEP / U.S. Census Bureau";
+        constexpr Text outline = "OpenFreeMap / (c) OpenMapTiles";
+        if (row(streets, std::string(outline) + " / " + std::string(aerial),
+                std::string(crowns) + " / " + std::string(cover))) {
+            forestCredits = false;
+        } else if (!row(streets, outline, aerial)) {
+            row(streets);
+            if (!row(outline, aerial)) {
+                row(outline);
+                row(aerial);
+            }
+        }
+    }
+    if (forestCredits) {
+        if (!row(crowns, cover)) {
+            row(crowns);
+            row(cover);
+        }
+    }
     const bool useRegional = s.altitudeM < 420000. || (s.resident > 0 && s.altitudeM < 4500000.);
     if (!useRegional) {
         row(earth);
     } else {
         const Text relief = s.streaming ? tiles : Text{};
         const Text local = s.swiss ? swiss : Text{};
+        if (!s.swiss && row(earth, relief, std::string(imagery) + " " + std::string(sentinel)))
+            return lines;
         if (!row(earth, relief, local)) {
             row(earth);
             row(s.swiss ? local : relief, s.swiss ? relief : Text{});
@@ -150,10 +177,12 @@ void brand(Painter& p, const HudStats& s, float margin, bool compact) {
     const float x = margin + 54;
     float at = p.text(x, margin + 12, "FROG ENGINE", 15, white, 1.45f);
     if (!compact) {
-        constexpr Text views[] = {"EARTH",         "EIGER",     "ALETSCH GLACIER", "STRATOSPHERE",
+        constexpr Text views[] = {"SAN FRANCISCO", "EIGER",     "ALETSCH GLACIER", "STRATOSPHERE",
                                   "ALPINE SUNSET", "EARTH",     "SWISS ALPS",      "SWITZERLAND TO MILAN",
                                   "NIGHT LIGHTS",  "MOUNT FUJI"};
-        const int route = s.autoplay && s.view > 0 && s.view < int(std::size(views)) ? s.view : 0;
+        const int route = (s.autoplay || s.paused) && s.view >= 0 && s.view < int(std::size(views))
+                              ? s.view
+                              : (s.bay ? 0 : 5);
         at = p.text(at + 11, margin + 12, "/", 14, rule);
         p.text(at + 12, margin + 12, views[route], 13, mist, 1.15f);
     }
@@ -171,6 +200,16 @@ void brand(Painter& p, const HudStats& s, float margin, bool compact) {
         while (measure(name, 13, .18f) > 235)
             name.remove_suffix(1);
         p.text(x, margin + 55, name, 13, lime, .18f);
+    } else if (!s.help && !s.debug && s.clouds && s.view == 0 && (s.autoplay || s.paused) && !s.search) {
+        const char* chapter = bayChapters[0].name;
+        for (auto c : bayChapters)
+            if (s.tourSeconds >= c.second)
+                chapter = c.name;
+        int t = int(std::fmod(s.tourSeconds, 3600.));
+        float end = p.text(x, margin + 55, format("%02d:%02d", t / 60, t % 60), 12, white);
+        end = p.text(end + 11, margin + 55, chapter, 13, lime, .18f);
+        if (!compact)
+            p.text(end + 13, margin + 55, "<   >", 12, mist);
     } else if (!s.help && (s.debug || !s.clouds)) {
         Text label = s.debug == 1   ? "MESH LEVELS"
                      : s.debug == 2 ? "BARE TERRAIN"
@@ -267,13 +306,14 @@ void controls(Painter& p, float x, float bottom, float available) {
     struct Row {
         Text key, action, other, second;
     };
-    constexpr Row rows[] = {{"1 - 4", "Alpine flights", "Drag", "Pan globe / look"},
+    constexpr Row rows[] = {{"0", "San Francisco", "Pinch", "Zoom globe"},
+                            {"1 - 4", "Alpine flights", "Drag", "Pan globe / look"},
                             {"5", "Earth from space", "Right drag", "Tilt globe"},
                             {"6", "Dive to the Alps", "Wheel", "Zoom / flight speed"},
                             {"7", "Fly to Milan", "2x click", "Focus on terrain"},
                             {"8", "Night lights", "G", "Globe above you"},
-                            {"9", "Circle Mount Fuji", "Ctrl drag", "Tilt globe"},
-                            {"Space", "Play / pause", "O", "Orbit terrain"},
+                            {"9", "Circle Mount Fuji", "Left / Right", "Bay chapters"},
+                            {"Space", "Play / pause", "O", "Orbit point"},
                             {"T", "Day cycle", "W / S", "Forward / back"},
                             {"[ / ]", "Time +/- 15 min", "A / D", "Move sideways"},
                             {"C", "Clouds", "Q / E", "Down / up"},
@@ -395,6 +435,7 @@ std::vector<HudVertex> makeHud(const HudStats& s) {
             p.right(right - 132, bottom - 9,
                     s.traveling  ? "FLYING TO"
                     : s.globe    ? "GLOBE"
+                    : s.paused   ? "PAUSED"
                     : s.autoplay ? "AUTOPLAY"
                     : s.orbit    ? "ORBIT"
                                  : "FREE FLIGHT",
@@ -406,13 +447,16 @@ std::vector<HudVertex> makeHud(const HudStats& s) {
             findPlace(p, width, height, *s.search);
         } else if (s.help) {
             controls(p, right, bottom - 47, width - 2 * margin);
+        } else if (!s.target.empty() && width >= 930) {
+            auto label = format("%.*s    /    %.1f m MSL", int(s.target.size()), s.target.data(), s.targetM);
+            p.centered(width * .5f, margin + 25, label, 15, white);
         } else if (s.globe && s.altitudeM >= 420000.) {
             const float start = width >= 1040  ? width * .5f - 190
                                 : width >= 720 ? width * .5f - 134
                                                : width * .5f;
             keyHint(p, start, bottom - 9, "6", "Dive to the Alps", lime);
             if (width >= 720)
-                keyHint(p, start + 158, bottom - 9, "7", "Fly to Milan", lime);
+                keyHint(p, start + 158, bottom - 9, "0", "San Francisco", lime);
             if (width >= 1040)
                 keyHint(p, start + 288, bottom - 9, "F", "Find a place", mist);
         } else if (s.globe && width >= 760) {

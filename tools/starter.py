@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pillow>=11,<14"]
 # ///
-"""Prepare the Alpine descent, flight to Milan and Mount Fuji for offline use."""
+"""Prepare the Alpine descent, flight to Milan, Fuji and San Francisco for offline use."""
 
 import argparse
 import math
@@ -27,7 +27,9 @@ MAX_BODY = 512 * 1024
 
 def xy(lat, lon, zoom):
     scale = 1 << zoom
-    return scale * (0.5 + lon / 360), scale * (0.5 - math.asinh(math.tan(math.radians(lat))) / math.tau)
+    return scale * (0.5 + lon / 360), scale * (
+        0.5 - math.asinh(math.tan(math.radians(lat))) / math.tau
+    )
 
 
 def corridor(zoom, start, finish, width_km):
@@ -68,6 +70,14 @@ def selection():
         for dx in range(-radius, radius + 1):
             for dy in range(-radius, radius + 1):
                 keys.add((z, int(x) + dx, int(y) + dy))
+    # During the approach, the North Bay and East Bay remain in view well
+    # outside the high-resolution city chart. Keep those hills on disk.
+    for z in range(6, 14):
+        x, y = xy(37.793, -122.433, z)
+        radius = 1 if z < 9 else (2 if z < 11 else 3)
+        for dx in range(-radius, radius + 1):
+            for dy in range(-radius, radius + 1):
+                keys.add((z, int(x) + dx, int(y) + dy))
     return sorted(keys)
 
 
@@ -80,7 +90,12 @@ def checksum(payload):
 
 
 def validate(raw, kind):
-    if not 0 < len(raw) <= MAX_BODY or (kind == "JPEG" and not raw.endswith(b"\xff\xd9")):
+    # Solid ocean tiles on EOX's .jpg endpoint can be indexed PNGs.
+    if kind == "JPEG" and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        kind = "PNG"
+    if not 0 < len(raw) <= MAX_BODY or (
+        kind == "JPEG" and not raw.endswith(b"\xff\xd9")
+    ):
         raise ValueError(f"Bad {kind} body")
     with Image.open(BytesIO(raw), formats=[kind]) as image:
         if image.size != (256, 256):
@@ -95,7 +110,12 @@ def verify(path, key):
     data = path.read_bytes()
     magic, z, x, y, jpg, png, digest = HEADER.unpack_from(data)
     payload = data[HEADER.size :]
-    if magic != b"FG01" or (z, x, y) != key or jpg + png != len(payload) or digest != checksum(payload):
+    if (
+        magic != b"FG01"
+        or (z, x, y) != key
+        or jpg + png != len(payload)
+        or digest != checksum(payload)
+    ):
         raise ValueError("Invalid tile key, header or checksum")
     validate(payload[:jpg], "JPEG")
     validate(payload[jpg:], "PNG")
@@ -160,6 +180,8 @@ def check_landmarks():
         ("Lake Como", 45.98, 9.22, 170, 220),
         ("Milan", 45.47, 9.19, 80, 190),
         ("Mount Fuji", 35.361, 138.727, 3400, 3900),
+        ("Golden Gate Strait", 37.82, -122.495, -150, 10),
+        ("Twin Peaks", 37.752, -122.447, 190, 320),
     ]:
         x, y = xy(lat, lon, 11)
         data = (OUTPUT / "11" / str(int(x)) / f"{int(y)}.frog").read_bytes()
@@ -182,14 +204,18 @@ def check_landmarks():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--verify", action="store_true", help="Check every pair without downloading tiles"
+        "--verify",
+        action="store_true",
+        help="Check every pair without downloading tiles",
     )
     args = parser.parse_args()
     keys = selection()
     print("Tiles by zoom", dict(Counter(key[0] for key in keys)), flush=True)
     total = downloaded = 0
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for i, (size, new) in enumerate(pool.map(lambda key: prepare(key, args.verify), keys), 1):
+        for i, (size, new) in enumerate(
+            pool.map(lambda key: prepare(key, args.verify), keys), 1
+        ):
             total += size
             downloaded += new
             if i % 20 == 0 or i == len(keys):

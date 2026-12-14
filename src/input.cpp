@@ -114,11 +114,19 @@ bool poll(SDL_Window* window, Flight& flight, Gpu& gpu, fs::path& shot, const fs
         if (ev.type != SDL_EVENT_KEY_DOWN || ev.key.repeat)
             continue;
         auto key = ev.key.key;
-        if (key >= SDLK_1 && key <= SDLK_9) {
-            flight.preset(int(key - SDLK_1) + 1);
+        if (key >= SDLK_0 && key <= SDLK_9) {
+            flight.preset(int(key - SDLK_0));
+            gpu.restartHistory();
             continue;
         }
         switch (key) {
+        case SDLK_LEFT:
+        case SDLK_RIGHT:
+            if (flight.view == 0) {
+                flight.chapter(key == SDLK_RIGHT);
+                gpu.restartHistory();
+            }
+            break;
         case SDLK_ESCAPE:
             return false;
         case SDLK_G:

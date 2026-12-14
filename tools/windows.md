@@ -16,14 +16,14 @@ The build audits the x64 machine type, DLL dependencies and imported SDL symbols
 
 ## Windows smoke test
 
-Double-click **Run diagnostics.cmd**. It renders Earth, the Eiger, Italy and Mount Fuji, measures the complete descent and Milan routes offscreen at 1080p, then opens a 600-frame window. Each run writes four images and a log to its own subfolder in `Diagnostics`. It uses only local data and sends no results anywhere.
+Double-click **Run diagnostics.cmd**. It renders Earth, the Eiger, Italy, Mount Fuji, downtown San Francisco and the Golden Gate, measures the downtown, Alpine descent and Milan routes offscreen at 1080p, then opens a 600-frame window over the bridge. Each run writes six images and a log to its own subfolder in `Diagnostics`. It uses only local data and sends no results anywhere.
 
 For individual checks, use PowerShell from the extracted folder.
 
 ```powershell
-.\frog.exe --offline --view 6 --size 1440x900 --frames 600
+.\frog.exe --offline --view 0 --time 105 --size 1440x900 --frames 600
 .\frog.exe --view 4 --clean --size 1920x1080 --still captures/sunset.png
-.\frog.exe --view 1 --clean --size 1920x1080 --bench 500
+.\frog.exe --view 0 --clean --size 1920x1080 --bench 14760 --trace Diagnostics/flight.csv
 ```
 
 Check the reported GPU, driver and target size and inspect the saved image. For a Vulkan validation pass on a development PC, install the Vulkan SDK and add `--validation` to the first command. Cross-compilation and import checks alone cannot establish driver support or frame rate.

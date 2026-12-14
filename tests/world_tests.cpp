@@ -144,6 +144,26 @@ void checkGlobe() {
     require(globalHeight(dem, {90., 22., 0.}) == 400 && globalHeight(dem, {-90., 22., 0.}) == 400,
             "pole clamp");
 }
+void checkReprojection() {
+    auto a = frameOf(tour(0, 34), 1440, 900, 34, 1, 1, 0);
+    auto b = frameOf(tour(0, 34.01), 1440, 900, 34.01, 1, 1, 0);
+    reproject(b, a, 7);
+    require(b.sampleInfo.z > .8f, "history retained at interactive rates");
+    auto skip = frameOf(tour(0, 35), 1440, 900, 35, 1, 1, 0);
+    reproject(skip, a, 8);
+    require(skip.sampleInfo.z == 0, "seek invalidates history");
+    auto resize = frameOf(tour(0, 34), 1280, 900, 34, 1, 1, 0);
+    reproject(resize, a, 8);
+    require(resize.sampleInfo.z == 0, "resize invalidates history");
+    double x = 0, y = 0;
+    for (unsigned k = 0; k < 8; k++) {
+        auto f = a;
+        reproject(f, a, k);
+        x += f.sampleInfo.x;
+        y += f.sampleInfo.y;
+    }
+    require(x == 0 && y == 0, "unbiased jitter sequence");
+}
 void checkTours() {
     for (int landmark : {1, 2, 3, 4, 9}) {
         require(length(tour(landmark, 0).eye - tour(landmark, 180).eye) < 1e-8, "continuous loop");
@@ -175,6 +195,7 @@ int main() {
     checkChart();
     checkMesh();
     checkOrbit();
+    checkReprojection();
     checkTours();
     checkGlobe();
     std::cout << "World checks passed\n";

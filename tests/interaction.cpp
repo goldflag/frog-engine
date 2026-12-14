@@ -17,7 +17,9 @@ void check(bool validation) {
     fs::path output = ".build/interaction";
     fs::create_directories(output);
     auto planet = loadHeights(data, "planet");
-    std::vector<uint16_t> alps, detail;
+    std::vector<uint16_t> alps, detail, bay;
+    if (fs::exists(data / "bay.h16.bin"))
+        bay = loadHeights(data, "bay");
     if (fs::exists(data / "alps.h16.bin"))
         alps = loadHeights(data, "alps");
     if (!alps.empty() && fs::exists(data / "swiss.h16.bin"))
@@ -37,8 +39,9 @@ void check(bool validation) {
         throw std::runtime_error(SDL_GetError());
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(w, SDL_DestroyWindow);
     TileSet pages({}, false, data / "starter", 0);
-    Terrain chart{alps, detail, planet, &pages};
+    Terrain chart{alps, detail, planet, &pages, bay};
     Gpu gpu(w, drawable(w), chart, data, FROG_SHADER_DIR, true, validation);
+    chart.objects = gpu.objectLayer();
     Flight f(chart);
     Finder finder{Places(data)};
     fs::path shot;
@@ -56,7 +59,9 @@ void check(bool validation) {
                 f.tick(1. / 60., {}, false);
             auto [x, y] = gpu.size();
             pages.tick(f.tileCamera(), x, y, true, 1. / 60.);
-            auto u = frameOf(f.cam, x, y, f.time, f.hour, 1, f.debug);
+            auto u = frameOf(f.cam, x, y, f.worldTime, f.hour, 1, f.debug);
+            u.bay.w = bay.empty() ? 0.f : 1.f;
+            u.shadow.w = 1.f;
             u.stream.w = f.clouds ? 1.f : 0.f;
             u.stream.y = float(pages.stats().resident);
             u.eye.w = detail.empty() ? 0 : detailExtent;
@@ -66,6 +71,10 @@ void check(bool validation) {
             stats.search = finder.open ? &finder.places : nullptr;
             stats.globe = f.globe.has_value();
             stats.view = f.view;
+            stats.bay = !bay.empty() && u.site.w == 1;
+            stats.paused = f.paused;
+            stats.autoplay = f.autoplay;
+            stats.tourSeconds = f.time;
             stats.help = f.help;
             stats.debug = f.debug;
             stats.localHour = f.localTime();
@@ -245,6 +254,41 @@ void check(bool validation) {
     key(SDLK_9);
     step(3);
     need(f.autoplay && f.view == 9, "Fuji orbit");
+    if (!bay.empty()) {
+        key(SDLK_0);
+        key(SDLK_RIGHT);
+        key(SDLK_RIGHT);
+        step(4);
+        need(f.autoplay && f.view == 0 && f.time >= 29 && f.time < 30 && height() < 210, "downtown chapter");
+        need(gpu.objects().buildings > 100 && gpu.objects().boats > 0, "Bay draw lists");
+        key(SDLK_SPACE);
+        key(SDLK_LEFT);
+        step(3);
+        need(f.paused && f.time == 20. && f.worldTime == 20., "paused seek");
+        key(SDLK_SPACE);
+        for (int i = 0; i < 7; i++)
+            key(SDLK_RIGHT);
+        step(4);
+        need(f.time >= 105 && f.time < 106 && gpu.objects().cars > 0, "bridge traffic");
+        f.cam.eye = position(37.7898, -122.395333, 510);
+        f.cam.pitch = -90. * rad;
+        e = {};
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.clicks = 2;
+        e.button.x = logicalWidth * .5f;
+        e.button.y = logicalHeight * .5f;
+        send(e);
+        need(f.orbit && f.orbit->object && f.orbit->object->name == "181 Fremont",
+             "pick a tower through SDL");
+        drag(false);
+        step(4);
+        need(f.orbit && dot(unit(f.orbit->focus - f.cam.eye), f.cam.forward()) > 1. - 1e-9,
+             "orbit keeps tower centered");
+        key(SDLK_5);
+        step(4);
+        need(f.globe && !gpu.objects().triangles, "leave city");
+    }
     gpu.idle();
     std::cout << "SDL and swapchain checks passed, " << pages.stats().loaded << " tiles.\n";
 }

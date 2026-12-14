@@ -43,6 +43,40 @@
 #endif
 
 namespace frog {
+// Some high-zoom Terrarium pages contain adjacent overshoots and undershoots
+// of hundreds of metres on otherwise level ground. Only correct samples near
+// such pairs. Retain cliffs, isolated summits and the unmodified disk record.
+void TilePixels::repairElevationSpikes() {
+    if (key.z < 11 || heights.size() != 256 * 256)
+        return;
+    constexpr int radius = 6;
+    std::vector<std::pair<int, uint16_t>> fixes;
+    for (int y = radius; y < 256 - radius; ++y) {
+        for (int x = radius; x < 256 - radius; ++x) {
+            int index = y * 256 + x;
+            int h = heights[index];
+            if (std::abs(h - heights[index + 1]) < 160 && std::abs(h - heights[index - 1]) < 160 &&
+                std::abs(h - heights[index + 256]) < 160 && std::abs(h - heights[index - 256]) < 160)
+                continue;
+            constexpr int side = 2 * radius + 1;
+            std::array<uint16_t, side * side> patch;
+            auto next = patch.begin();
+            for (int row = -radius; row <= radius; ++row)
+                next = std::copy_n(heights.data() + index + row * 256 - radius, side, next);
+            auto [low, high] = std::minmax_element(patch.begin(), patch.end());
+            if (*high - *low < 850)
+                continue;
+            std::sort(patch.begin(), patch.end());
+            int mid = patch[patch.size() / 2];
+            if (patch[patch.size() * 3 / 4] - patch[patch.size() / 4] < 100 && mid - patch.front() > 300 &&
+                patch.back() - mid > 300 && std::abs(h - mid) > 135)
+                fixes.emplace_back(index, uint16_t(mid));
+        }
+    }
+    for (auto [index, h] : fixes)
+        heights[index] = h;
+}
+
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -86,8 +120,14 @@ void write32(uint8_t* p, uint32_t value) {
 }
 
 bool decode(Span jpg, Span png, TilePixels& out) {
-    if (jpg.size() < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 || jpg[jpg.size() - 2] != 0xff ||
-        jpg.back() != 0xd9 || png.size() < 24 || read32(png.data()) != 0x474e5089u)
+    // EOX can return indexed PNG over the ocean, including for .jpg requests.
+    auto isPng = [](Span s) {
+        return s.size() >= 32 && read32(s.data()) == 0x474e5089u &&
+               read32(s.data() + s.size() - 8) == 0x444e4549u;
+    };
+    bool isJpeg = jpg.size() >= 4 && jpg[0] == 0xff && jpg[1] == 0xd8 && jpg[jpg.size() - 2] == 0xff &&
+                  jpg.back() == 0xd9;
+    if ((!isJpeg && !isPng(jpg)) || !isPng(png))
         return false;
     auto image = [](Span data, int channels) {
         int w{}, h{};
@@ -110,6 +150,7 @@ bool decode(Span jpg, Span png, TilePixels& out) {
         height = uint16_t(std::max(0, metres));
         p += 3;
     }
+    out.repairElevationSpikes();
     return true;
 }
 

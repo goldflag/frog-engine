@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "bay_flight.hpp"
 #include <algorithm>
 #include <stdexcept>
 
@@ -38,6 +39,8 @@ Camera descent(double seconds) {
 Camera tour(int preset, double seconds) {
     auto angle = seconds * (2 * rad), c = std::cos(angle), s = std::sin(angle);
     Camera cam{};
+    if (preset == 0)
+        return bayFlight(seconds);
     if (preset == 5)
         return {position(29, 13, 15700000), 0, -90 * rad, 44 * rad};
     if (preset == 6)
@@ -119,6 +122,18 @@ Frame frameOf(const Camera& cam, uint32_t w, uint32_t h, double seconds, double 
     // metre-scale geometry stable in all hemispheres before casting to floats.
     constexpr double period = finestStep * (1 << levels);
     auto origin = basis.up * radius;
+    auto local = [](Geo g, double lat, double lon, float site) {
+        double scale = radius * std::cos(lat * rad);
+        return Float4{float(scale * rad * (g.lon - lon)), float(radius * rad * (lat - g.lat)), float(scale),
+                      site};
+    };
+    Float4 bay = local(g, bayLat, bayLon, 0.f);
+    Float4 site = local(g, bayLat, bayLon, 1.f);
+    for (auto candidate : {local(g, centerLat, centerLon, 2.f), local(g, fujiLat, fujiLon, 3.f)})
+        if (std::hypot(candidate.x, candidate.y) < std::hypot(site.x, site.y))
+            site = candidate;
+    if (std::max(std::abs(site.x), std::abs(site.y)) > 42000. || g.alt > 36000.)
+        site.w = 0;
     return {{float(r.x / tx), float(-u.x / ty), float(f.x * a), float(f.x), float(r.y / tx), float(-u.y / ty),
              float(f.y * a), float(f.y), float(r.z / tx), float(-u.z / ty), float(f.z * a), float(f.z), 0, 0,
              float(b), 0},
@@ -136,7 +151,43 @@ Frame frameOf(const Camera& cam, uint32_t w, uint32_t h, double seconds, double 
              float(my - std::floor(my))},
             {float(basis.east.y), 0, float(-basis.east.x), 0},
             {float(std::remainder(origin.x, 8192.)), float(std::remainder(origin.y, 8192.)),
-             float(std::remainder(origin.z, 8192.)), 0}};
+             float(std::remainder(origin.z, 8192.)), 0},
+            bay,
+            site,
+            {},
+            {},
+            {},
+            {},
+            {},
+            cam.eye};
+}
+
+void reproject(Frame& f, const Frame& prev, uint32_t number) {
+    // A stratified eight-point pattern. X/Y are framebuffer pixels. The
+    // previous matrix projects an unjittered ray into the resolved image.
+    constexpr int pattern[8][2] = {{1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7}};
+    uint32_t k = number % 8;
+    float history = float(std::min(number, 9u)) / float(std::min(number, 9u) + 1);
+    if (f.world.w != prev.world.w || f.viewport.x != prev.viewport.x || f.viewport.y != prev.viewport.y ||
+        std::abs(f.forwardTime.w - prev.forwardTime.w) > .125f ||
+        dot(xyz(f.forwardTime), xyz(prev.forwardTime)) < .98 || dot(xyz(f.sun), xyz(prev.sun)) < .98 ||
+        length(f.camera - prev.camera) > std::max(500., double(f.eye.y) * .22))
+        history = 0;
+    f.sampleInfo = {pattern[k][0] / 16.f, pattern[k][1] / 16.f, history, float(k)};
+    for (int col = 0; col < 16; col += 4) {
+        f.viewProj[col] += 2 * f.sampleInfo.x / f.viewport.x * f.viewProj[col + 3];
+        f.viewProj[col + 1] += 2 * f.sampleInfo.y / f.viewport.y * f.viewProj[col + 3];
+    }
+    if (history > 0) {
+        auto current = tangent(geographic(f.camera)), last = tangent(geographic(prev.camera));
+        auto row = [&](Float4 axis, double scale) {
+            auto v = last.world(xyz(axis)) * scale;
+            return pack(current.local(v), dot(f.camera - prev.camera, v));
+        };
+        f.lastX = row(prev.rightTan, 1. / prev.rightTan.w);
+        f.lastY = row(prev.upTan, -1. / prev.upTan.w);
+        f.lastZ = row(prev.forwardTime, 1.);
+    }
 }
 
 std::vector<Patch> visiblePatches(const Frame& frame, bool cull) {

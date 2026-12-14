@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "visible.glsl"
+// A second pass puts every bin in stable feature order. The order of atomic
+// appends would otherwise decide which of two coplanar rooftops wins.
+layout(local_size_x = 256) in;
+shared uint prefix[256];
+void main() {
+    uint bin = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    Batch b = batches[bin];
+    if (b.capacity == 0u)
+        return;
+    bool forest = (bin & 15u) >= 12u && (bin & 15u) < 15u;
+    uint words = forest ? (selection.treeCount + 31u) / 32u : b.words;
+    if (words == 0u)
+        return;
+    uint begin = lane * words / 256u, end = (lane + 1u) * words / 256u;
+    uint count = 0u;
+    for (uint w = begin; w < end; w++)
+        count += bitCount(bits[b.mask + w]);
+    prefix[lane] = count;
+    barrier();
+    for (uint step = 1u; step < 256u; step *= 2u) {
+        uint before = lane >= step ? prefix[lane - step] : 0u;
+        barrier();
+        prefix[lane] += before;
+        barrier();
+    }
+    if (lane == 255u) {
+        batches[bin].count = min(b.capacity, prefix[255]);
+        // The host resets these parameters before every dispatch. Flag
+        // actual truncation separately from a legitimately full list.
+        if (prefix[255] > b.capacity)
+            batches[bin].words = b.words | 0x80000000u;
+    }
+    uint start = prefix[lane] - count;
+    if (count == 0u || start >= b.capacity)
+        return;
+    for (uint w = begin; w < end; w++) {
+        uint mask = bits[b.mask + w];
+        while (mask != 0u && start < b.capacity) {
+            uint i = w * 32u + findLSB(mask);
+            uvec2 record =
+                forest ? uvec2(i + selection.firstTree, bits[selection.heights + i]) : uvec2(i, 0u);
+            instances[b.start + start++] = record;
+            mask &= mask - 1u;
+        }
+    }
+}

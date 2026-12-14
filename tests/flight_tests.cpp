@@ -1,5 +1,6 @@
 #include "flight.hpp"
 #include "places.hpp"
+#include "landmarks.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -58,6 +59,18 @@ void interaction() {
     require(!f.autoplay && geographic(f.cam.eye).lat < 45.5, "stop in Milan");
     f.setLocalTime(22.);
     require(std::abs(f.localTime() - 22.) < 1.e-7, "local time");
+    f.preset(0, 33);
+    f.chapter(true);
+    require(f.time == 37. && f.worldTime == 37. && f.autoplay, "jump forward");
+    f.toggleAutoplay();
+    f.chapter(false);
+    advance(f, 12);
+    require(!f.autoplay && f.paused && f.time == 29 && f.worldTime == 29, "pause and seek");
+    advance(f, 60, {0, 0, 1});
+    require(!f.paused && std::abs(f.worldTime - 30) < 1.e-8 && f.time == 29, "independent traffic clock");
+    f.preset(0, 280.);
+    f.chapter(true);
+    require(f.time == 0 && f.autoplay, "restart after the orbit");
 }
 void navigation() {
     Flight f({});
@@ -108,6 +121,12 @@ void places(const std::filesystem::path& data) {
     require(index.current() && index.current()->name == "Mount Fuji", "partial case insensitive name");
     index.erase();
     require(index.text() == "fuJ", "delete search text");
+    for (auto& pin : landmarkPins()) {
+        index.edit(pin.name);
+        require(index.current() && index.current()->name == pin.name &&
+                    index.current()->target.alt == pin.target.alt,
+                "landmark search and model name");
+    }
     index.edit(" -34.2, +179.9");
     require(index.current() && std::abs(index.current()->target.lat + 34.2) < .001, "decimal coordinates");
     index.edit("90 -180");

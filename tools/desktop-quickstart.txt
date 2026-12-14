@@ -1,11 +1,12 @@
-Frog Engine  /  Earth
+Frog Engine  /  San Francisco and Earth
 
 Extract the complete archive before starting. Keep data and shaders beside the
-executable. A GPU with a Vulkan 1.3 driver and dynamic rendering is required.
+executable. Use a desktop GPU with Vulkan 1.3, dynamic rendering, BC5/BC7,
+8192-pixel textures and at least 2 GiB of graphics memory for the packaged scenery at 1440 x 900.
 
 Windows x64
   Double-click frog.exe. For a local test, double-click Run diagnostics.cmd.
-  It saves four images and timing logs under Diagnostics. Nothing is uploaded.
+  It saves six images and timing logs under Diagnostics. Nothing is uploaded.
 
 Linux x64
   Run ./run.sh from the extracted folder. Install SDL 3.4+, the Vulkan loader,
@@ -13,6 +14,8 @@ Linux x64
   symbols through 2.35 and libstdc++ symbols through GLIBCXX_3.4.30.
 
 First flight
+  0      Fly from the Pacific to downtown San Francisco and the Golden Gate.
+  Left and right arrows jump between chapters of this flight.
   5      Return to the globe. Drag to move, scroll to zoom, right-drag to tilt.
   6      Descend from space into the Swiss Alps.
   7      Fly across the border to Milan.
@@ -24,7 +27,7 @@ Explore
   F      Find a city, a landmark or decimal coordinates such as 35.361, 138.727.
          Press Enter for daylight or Shift+Enter to keep the sun in position.
   G      Look down from the current altitude.
-  O      Orbit a terrain point. You can also double-click terrain while flying.
+  O      Orbit a point. Double-click a building, bridge or the ground while flying.
   Space  Pause or resume the route.
   WASD   Fly freely. Use Q and E for altitude and hold Shift to move faster.
   H      Show the full controls. Tab hides the instruments.

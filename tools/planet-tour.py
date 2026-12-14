@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stream a fixed-clock Vulkan flight to FFmpeg on macOS or Linux."""
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -8,13 +9,13 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "build" / "Planetary flight.mp4"
+BUILD = ROOT / "build"
 EXE = ROOT / "run.sh"
 SIZE = "1920x1080"
 FPS = 60
 
 
-def render(folder, view, seconds, speed):
+def render(folder, view, seconds, speed, start=0, hour=None):
     name = f"view-{view}.mp4"
     output = folder / name
     reader, writer = os.pipe()
@@ -26,6 +27,8 @@ def render(folder, view, seconds, speed):
             "-loglevel",
             "error",
             "-nostdin",
+            "-progress",
+            str(folder / "progress"),
             "-f",
             "rawvideo",
             "-pixel_format",
@@ -41,6 +44,8 @@ def render(folder, view, seconds, speed):
             "libx264",
             "-crf",
             "16",
+            "-threads",
+            "8",
             "-preset",
             "fast",
             "-pix_fmt",
@@ -63,6 +68,9 @@ def render(folder, view, seconds, speed):
                         str(EXE),
                         "--view",
                         str(view),
+                        "--time",
+                        str(start),
+                        *(["--hour", str(hour)] if hour is not None else []),
                         "--clean",
                         "--size",
                         SIZE,
@@ -86,18 +94,85 @@ def render(folder, view, seconds, speed):
     return name
 
 
+def chapters(folder):
+    output = subprocess.check_output([EXE, "--chapters"], text=True)
+    items = []
+    for line in output.splitlines():
+        time, sep, title = line.partition("\t")
+        if sep and time.isdecimal():
+            items.append((int(time), title))
+    if (
+        not items
+        or items[0][0] != 0
+        or sorted({t for t, _ in items}) != [t for t, _ in items]
+    ):
+        raise ValueError("Could not read chapter times from the viewer")
+    duration = items[-1][0] + 12
+    with (folder / "chapters").open("w") as info:
+        print(";FFMETADATA1", file=info)
+        print("title=San Francisco | Frog Engine", file=info)
+        for (start, name), (end, _) in zip(items, items[1:] + [(duration, "")]):
+            label = "".join("\\" + c if c in "=;#\\" else c for c in name)
+            print(
+                f"[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={label}",
+                file=info,
+            )
+    return duration
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--bay", action="store_true", help="Full Bay flight with chapter markers"
+    )
+    selection.add_argument(
+        "--highlights",
+        action="store_true",
+        help="Short daytime and evening Bay flight excerpts",
+    )
+    options = parser.parse_args()
     if os.name != "posix" or not shutil.which("ffmpeg"):
         raise SystemExit("Run on macOS or Linux with FFmpeg and libx264 installed")
     os.chdir(ROOT)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUT.parent, prefix=".planet-tour.") as tmp:
+    BUILD.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix=".planet-tour.") as tmp:
         folder = Path(tmp)
+        metadata = []
+        if options.bay:
+            duration = chapters(folder)
+            out = BUILD / "San Francisco.mp4"
+            scenes = [(0, duration, 1)]
+            metadata = [
+                "-i",
+                str(folder / "chapters"),
+                "-map_metadata",
+                "1",
+                "-map_chapters",
+                "1",
+            ]
+        elif options.highlights:
+            out = BUILD / "Bay highlights.mp4"
+            scenes = [
+                (0, 6, 1, 13),
+                (0, 9, 1, 29),
+                (0, 6, 1, 47),
+                (0, 6, 1, 107),
+                (0, 5, 1, 162),
+                (0, 6, 1, 207),
+                (0, 4, 1, 165, 20.1),
+                (0, 6, 1, 246, 19.95),
+            ]
+        else:
+            out = BUILD / "Planetary flight.mp4"
+            scenes = [(6, 34, 1), (7, 84, 4), (9, 24, 3), (8, 12, 2)]
         with (folder / "cuts").open("w") as cuts:
-            # Full descent, Italy at 4x, a 3x Fuji circuit excerpt and night at 2x.
-            for view, seconds, speed in [(6, 34, 1), (7, 84, 4), (9, 24, 3), (8, 12, 2)]:
-                print(f"Rendering route {view}", flush=True)
-                print(f"file '{render(folder, view, seconds, speed)}'", file=cuts)
+            for i, scene in enumerate(scenes):
+                print(f"Rendering {out.stem} clip {i + 1} of {len(scenes)}", flush=True)
+                product = folder / render(folder, *scene)
+                name = f"clip-{i}.mp4"
+                product.rename(folder / name)
+                print(f"file '{name}'", file=cuts)
         subprocess.run(
             [
                 "ffmpeg",
@@ -111,6 +186,7 @@ def main():
                 "0",
                 "-i",
                 str(folder / "cuts"),
+                *metadata,
                 "-c",
                 "copy",
                 "-movflags",
@@ -119,8 +195,8 @@ def main():
             ],
             check=True,
         )
-        (folder / "movie.mp4").replace(OUT)
-    print(f"Wrote {OUT}")
+        (folder / "movie.mp4").replace(out)
+    print(f"Wrote {out}")
 
 
 if __name__ == "__main__":

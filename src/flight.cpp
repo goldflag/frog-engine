@@ -1,4 +1,5 @@
 #include "flight.hpp"
+#include "bay_flight.hpp"
 #include <algorithm>
 
 namespace frog {
@@ -18,20 +19,22 @@ Flight::Flight(Terrain chart, int id, double elapsed) : terrain(chart) {
 }
 void Flight::release() {
     autoplay = false;
+    paused = false;
     orbit.reset();
     globe.reset();
     journey.reset();
     centerTarget = false;
 }
 void Flight::preset(int id, double elapsed) {
-    constexpr double hours[] = {12.,  17.,  7.4,  14.5,  18.9,
-                                16.6, 16.6, 14.5, 20.75, 16.7 - (138.727 - centerLon) / 15.};
+    constexpr double hours[] = {
+        16.75 - (bayLon - centerLon) / 15., 17., 7.4, 14.5, 18.9, 16.6, 16.6, 14.5, 20.75,
+        16.7 - (138.727 - centerLon) / 15.};
     static_assert(std::size(hours) == lastView + 1);
     release();
     fov.reset();
     view = id;
-    time = elapsed;
-    hour = hours[id];
+    time = worldTime = elapsed;
+    hour = wrapHour(hours[id]);
     cycle = false;
     cam = tour(view, time);
     cam.constrain(terrain);
@@ -40,6 +43,30 @@ void Flight::preset(int id, double elapsed) {
     speedReadout = 0;
     if (view == 5)
         globe.emplace(cam);
+}
+void Flight::chapter(bool next) {
+    if (view != 0)
+        return;
+    double target = 0;
+    for (auto& c : bayChapters) {
+        if (next && c.second > time + .1) {
+            target = c.second;
+            break;
+        }
+        if (!next && c.second < time - 1.)
+            target = c.second;
+    }
+    bool hold = paused;
+    release();
+    time = worldTime = target;
+    paused = hold;
+    autoplay = !hold;
+    cam = tour(view, time);
+    if (fov)
+        cam.fov = *fov;
+    cam.constrain(terrain);
+    velocity = {};
+    speedReadout = 0;
 }
 void Flight::overhead() {
     release();
@@ -145,6 +172,7 @@ void Flight::toggleAutoplay() {
     if (!was && view == 7 && time >= traverseSeconds)
         time = 0;
     autoplay = !was;
+    paused = was;
 }
 void Flight::zoom(double degrees) {
     if (journey)
@@ -240,6 +268,10 @@ void Flight::tick(double dt, Vec3 movement, bool boost) {
         cam.eye = unit(cam.eye + delta) * (length(cam.eye) + dot(delta, radial));
         cam.constrain(terrain);
     }
+    // Keep traffic and water moving when the pilot leaves the scripted
+    // path. A deliberate pause freezes the simulation for inspection.
+    if (!paused)
+        worldTime += dt;
     if (cycle)
         hour = wrapHour(hour + dt * .35);
     speedReadout = dt > 0 ? length(cam.eye - previous) / dt : 0;

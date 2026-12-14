@@ -33,10 +33,11 @@ folder so both relative paths resolve.
 
 ```sh
 ./frog --offline --view 5 --still globe.png
-./frog --offline --view 2
+./frog --offline --view 0 --time 29
+./frog --offline --view 0 --time 105 --bench 900 --trace bridge.csv
 ```
 
-Use an x86-64 Linux system with a Vulkan 1.3 driver and loader, SDL 3.4+,
+Use an x86-64 Linux system with a Vulkan 1.3 driver and loader, BC5/BC7 textures and an 8192-pixel image limit or higher, SDL 3.4+,
 libcurl with the OpenSSL ABI (`libcurl.so.4`), glibc and libstdc++. The viewer imports
 symbols through `GLIBC_2.35` and `GLIBCXX_3.4.30`. Installed libraries may have
 higher requirements. Use the target distribution's runtime libraries. The

@@ -1,4 +1,5 @@
 #include "input.hpp"
+#include "bay_flight.hpp"
 #ifdef _WIN32
 #include <SDL3/SDL_main.h>
 #endif
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -54,12 +56,12 @@ struct Options {
     fs::path loader = FROG_VULKAN_LOADER;
 #endif
     bool detail = true, cull = true, orbit = false;
-    fs::path cache = cachePath();
+    fs::path cache = cachePath(), trace, poses;
     enum class Source { Auto, Base, Offline, Live } source = Source::Auto;
     double hz = 30, wait = -1;
-    int diskMiB = 1024;
-    bool alps = true, clouds = true;
-    int view = 5, frames = 0, bench = 0, debug = 0;
+    int diskMiB = 1024, msaa = 0;
+    bool alps = true, clouds = true, city = true, trees = true, shadows = true, traffic = true;
+    int view = -1, frames = 0, bench = 0, debug = 0;
     double seconds = 0;
     std::optional<double> fov;
     std::optional<double> hour;
@@ -72,15 +74,19 @@ struct Options {
 void usage() {
     std::puts(
         "Frog Engine | Earth\n"
-        "  ./run.sh [--view 1..9] [--hour 0..24] [--size 1440x900] [--retina] [--no-vsync]\n"
+        "  ./run.sh [--view 0..9] [--chapters] [--hour 0..24] [--size 1440x900] [--retina] [--no-vsync]\n"
         "           [--time SECONDS] [--fov DEGREES] [--exposure SCALE] [--orbit] [--paused] [--clean] "
         "[--help-panel]\n"
         "           [--at LAT LON METRES HEADING PITCH | --place NAME] [--lod|--bare] [--validation]\n"
-        "           [--still PATH.png] [--bench FRAMES] [--frames N] [--data DIRECTORY]\n"
-        "           [--sequence DIR|--raw FILE.bgra  --frames N --hz 30] [--no-detail] [--no-cull]\n"
+        "           [--still PATH.png] [--bench FRAMES [--trace FILE.csv]] [--frames N] [--data DIRECTORY] "
+        "[--shaders DIRECTORY]\n"
+        "           [--sequence DIR|--raw FILE.bgra  --frames N --hz 30] [--poses FILE.csv]\n"
+        "           [--no-detail] [--no-cull]\n"
         "           [--stream|--offline|--no-stream] [--cache DIR] [--disk-mib N] [--wait-tiles SEC]\n"
-        "           [--pages] [--no-alps] [--no-clouds]\n"
-        "Views 5 globe, 6 descent, 7 Milan flight, 8 night lights, 9 Mount Fuji. Views 1-4 Swiss Alps.\n"
+        "           [--pages] [--no-alps] [--no-clouds] [--no-city] [--no-trees] [--no-shadows] "
+        "[--no-traffic] [--msaa 1|2|4|8]\n"
+        "Views 0 San Francisco, 5 globe, 6 descent, 7 Milan flight, 8 night lights, 9 Mount Fuji. Views 1-4 "
+        "Swiss Alps.\n"
         "F finds a place. H toggles controls. Use --still or --bench for an offscreen Vulkan run.");
 }
 Options parse(int argc, char** argv) {
@@ -138,11 +144,18 @@ Options parse(int argc, char** argv) {
                 throw std::runtime_error("Invalid number for " + arg);
             return n;
         };
+        if (arg == "--chapters") {
+            for (const auto& chapter : bayChapters)
+                std::printf("%.0f\t%s\n", chapter.second, chapter.name);
+            std::exit(0);
+        }
         if (arg == "--help" || arg == "-h") {
             usage();
             std::exit(0);
         } else if (arg == "--data")
             opts.data = utf8Path(value());
+        else if (arg == "--shaders")
+            opts.shaders = utf8Path(value());
         else if (arg == "--stream")
             opts.source = Options::Source::Live;
         else if (arg == "--offline")
@@ -153,7 +166,11 @@ Options parse(int argc, char** argv) {
             opts.cache = utf8Path(value());
         else if (arg == "--place")
             opts.place = value();
-        else if (arg == "--disk-mib")
+        else if (arg == "--msaa") {
+            opts.msaa = count();
+            if (opts.msaa != 1 && opts.msaa != 2 && opts.msaa != 4 && opts.msaa != 8)
+                throw std::runtime_error("MSAA must be 1, 2, 4 or 8");
+        } else if (arg == "--disk-mib")
             opts.diskMiB = count(true);
         else if (arg == "--wait-tiles") {
             opts.wait = number();
@@ -165,6 +182,10 @@ Options parse(int argc, char** argv) {
             opts.debug = 3;
         else if (arg == "--no-alps")
             opts.alps = false;
+        else if (arg == "--trace")
+            opts.trace = utf8Path(value());
+        else if (arg == "--poses")
+            opts.poses = utf8Path(value());
         else if (arg == "--still")
             opts.still = utf8Path(value());
         else if (arg == "--raw")
@@ -177,10 +198,18 @@ Options parse(int argc, char** argv) {
             opts.orbit = true;
         else if (arg == "--no-detail")
             opts.detail = false;
+        else if (arg == "--no-city")
+            opts.city = false;
+        else if (arg == "--no-trees")
+            opts.trees = false;
+        else if (arg == "--no-traffic")
+            opts.traffic = false;
+        else if (arg == "--no-shadows")
+            opts.shadows = false;
         else if (arg == "--no-cull")
             opts.cull = false;
         else if (arg == "--view")
-            opts.view = count();
+            opts.view = count(true);
         else if (arg == "--frames")
             opts.frames = count();
         else if (arg == "--bench")
@@ -228,7 +257,7 @@ Options parse(int argc, char** argv) {
         } else
             throw std::runtime_error("Unknown option " + arg);
     }
-    if ((opts.fov && (*opts.fov < 20 || *opts.fov > 100)) || opts.view < 1 || opts.view > lastView ||
+    if ((opts.fov && (*opts.fov < 20 || *opts.fov > 100)) || opts.view > lastView ||
         !std::isfinite(opts.exposure) || opts.exposure <= 0 ||
         (opts.hour && (*opts.hour < 0 || *opts.hour > 24)))
         throw std::runtime_error("Option out of range, see --help");
@@ -238,6 +267,19 @@ Options parse(int argc, char** argv) {
             int(opts.bench != 0) >
         1)
         throw std::runtime_error("Pick one of --still, --bench, --raw or --sequence");
+    if (!opts.trace.empty() && !opts.bench)
+        throw std::runtime_error("Use --trace FILE.csv with --bench N");
+    if (!opts.poses.empty()) {
+        if (!opts.headless() || opts.bench)
+            throw std::runtime_error("Use --poses FILE.csv with --still, --raw or --sequence");
+        const auto media = !opts.still.empty() ? opts.still : !opts.raw.empty() ? opts.raw : opts.sequence;
+        const auto pose = fs::weakly_canonical(fs::absolute(opts.poses));
+        const auto target = fs::weakly_canonical(fs::absolute(media));
+        if (pose == target || (fs::exists(pose) && fs::exists(target) && fs::equivalent(pose, target)) ||
+            (!opts.sequence.empty() && pose.parent_path() == target &&
+             pose.filename().u8string().starts_with(u8"frame-") && pose.extension() == ".png"))
+            throw std::runtime_error("Use a separate file for camera poses");
+    }
     if (opts.place && (opts.camera || opts.place->empty()))
         throw std::runtime_error("Supply a name for --place or coordinates for --at");
     if (opts.source == Options::Source::Auto)
@@ -249,6 +291,18 @@ Options parse(int argc, char** argv) {
     return opts;
 }
 
+// Pixel coordinates are measured from the upper left edge. Export the nominal
+// pinhole camera, independent of the subpixel pattern used for antialiasing.
+void recordPose(std::ostream& csv, int frame, const Flight& flight, Geo geo, Size size, float exposure) {
+    const auto& cam = flight.cam;
+    const double focal = .5 * size.height / std::tan(.5 * cam.fov);
+    csv << frame << ',' << flight.worldTime << ',' << geo.lat << ',' << geo.lon << ',' << geo.alt << ','
+        << size.width << ',' << size.height << ',' << focal << ',' << focal << ',' << .5 * size.width << ','
+        << .5 * size.height;
+    for (Vec3 axis : {cam.eye, cam.right(), cam.up() * -1., cam.forward(), sunlight(flight.hour)})
+        csv << ',' << axis.x << ',' << axis.y << ',' << axis.z;
+    csv << ',' << exposure << '\n';
+}
 struct Metrics {
     double fps{}, cpu{}, gpu{-1};
     void update(double work, double draw) {
@@ -267,11 +321,11 @@ double percentile(std::vector<double> values, double quantile) {
 int run(const Options& o, SDL_Window* window) {
     const auto start = Clock::now();
     const auto planet = loadHeights(o.data, "planet");
-    std::vector<uint16_t> heights, detail;
+    std::vector<uint16_t> heights, detail, bay;
     if (o.alps && fs::exists(o.data / "alps.h16.bin"))
         heights = loadHeights(o.data, "alps");
     if (!heights.empty() && o.detail && fs::exists(o.data / "swiss.h16.bin") &&
-        fs::exists(o.data / "swiss.rgba.bin")) {
+        (fs::exists(o.data / "swiss.rgba.bin") || fs::exists(o.data / "swiss.bc7.bin"))) {
         detail = loadHeights(o.data, "swiss");
         std::puts("Swiss inset: 6 m");
     }
@@ -279,9 +333,14 @@ int run(const Options& o, SDL_Window* window) {
     if (o.source != Options::Source::Base)
         tiles = std::make_unique<TileSet>(o.cache, o.source == Options::Source::Live, o.data / "starter",
                                           uint64_t(o.diskMiB) << 20);
-    Terrain terrain{heights, detail, planet, tiles.get()};
-    Gpu gpu(window, window ? drawable(window) : o.size, terrain, o.data, o.shaders, o.vsync, o.validation);
-    Flight flight(terrain, o.view, o.seconds);
+    if (o.city && fs::exists(o.data / "bay.h16.bin"))
+        bay = loadHeights(o.data, "bay");
+    Terrain terrain{heights, detail, planet, tiles.get(), bay};
+    Gpu gpu(window, window ? drawable(window) : o.size, terrain, o.data, o.shaders, o.vsync, o.validation,
+            o.msaa, o.traffic, o.trees, o.orbit);
+    terrain.objects = gpu.objectLayer();
+    int initial = o.view >= 0 ? o.view : (!bay.empty() && !o.camera && !o.place ? 0 : 5);
+    Flight flight(terrain, initial, o.seconds);
     Finder finder{Places(o.data)};
     flight.debug = o.debug;
     flight.showHud = o.showHud;
@@ -305,14 +364,25 @@ int run(const Options& o, SDL_Window* window) {
         flight.cam.fov = 50. * rad;
         flight.overhead();
     }
-    if (o.paused)
+    if (o.paused) {
         flight.autoplay = false;
+        flight.paused = true;
+    }
     if (o.hour || o.camera || o.place)
         flight.setLocalTime(o.hour.value_or(14.5));
     if (o.fov)
         flight.zoom(*o.fov);
     if (o.orbit)
         flight.toggleOrbit();
+    if (flight.orbit && flight.orbit->object) {
+        auto& hit = *flight.orbit->object;
+        auto g = geographic(flight.orbit->focus);
+        std::printf("Focus: %.*s | lat %.7f lon %.7f | %.2f m MSL", int(hit.name.size()), hit.name.data(),
+                    g.lat, g.lon, g.alt);
+        if (hit.feature)
+            std::printf(" | feature %016llx", static_cast<unsigned long long>(hit.feature));
+        std::puts("");
+    }
     auto where = geographic(flight.cam.eye);
     std::printf("Ready in %.0f ms | view %d | lat %.6f lon %.6f | %.0f m MSL | %s\n",
                 ms(Clock::now() - start), flight.view, where.lat, where.lon, where.alt,
@@ -320,12 +390,36 @@ int run(const Options& o, SDL_Window* window) {
     std::fflush(stdout);
     Metrics metrics;
     std::vector<double> frameMs, cpuMs, gpuMs;
+    struct Observation {
+        double second;
+        Geo eye;
+        size_t patches;
+        int uploads, resident;
+    };
+    std::vector<Observation> trace;
+    if (!o.trace.empty()) {
+        if (!o.trace.parent_path().empty())
+            fs::create_directories(o.trace.parent_path());
+        trace.reserve(o.bench);
+    }
     int frame = 0;
     const int warmup = o.bench ? 24 : 0;
     const int end = o.bench ? warmup + o.bench : o.frames ? o.frames : window ? 0 : 1;
     auto last = Clock::now(), sampleStart = last;
     fs::path shot;
     const bool sequence = !o.sequence.empty() || !o.raw.empty();
+    std::ofstream poses;
+    if (!o.poses.empty()) {
+        if (!o.poses.parent_path().empty())
+            fs::create_directories(o.poses.parent_path());
+        poses.open(o.poses);
+        if (!poses)
+            throw std::runtime_error("Cannot open camera pose output");
+        poses << "frame,world_s,lat_deg,lon_deg,alt_m,width_px,height_px,fx_px,fy_px,cx_px,cy_px,"
+                 "eye_x_m,eye_y_m,eye_z_m,right_x,right_y,right_z,down_x,down_y,down_z,"
+                 "forward_x,forward_y,forward_z,sun_x,sun_y,sun_z,exposure\n"
+              << std::setprecision(17);
+    }
     std::ofstream raw;
     if (!o.raw.empty()) {
         if (!o.raw.parent_path().empty())
@@ -380,6 +474,9 @@ int run(const Options& o, SDL_Window* window) {
         }
         if (o.source != Options::Source::Live && !stream.io.queued && !stream.io.active && !stream.io.ready) {
             auto overview = [&](Vec3 eye) {
+                auto p = bayChart(geographic(eye));
+                if (!bay.empty() && std::max(std::abs(p.x), std::abs(p.z)) < 10000.)
+                    return p.y;
                 return overviewAltitude(geographic(eye), !heights.empty(), tiles.get());
             };
             if (flight.journey)
@@ -400,6 +497,7 @@ int run(const Options& o, SDL_Window* window) {
                 if ((stream.io.queued + stream.io.active + stream.io.ready == 0 && !stream.uploads) ||
                     ms(Clock::now() - preloadStart) >= o.wait * 1000.) {
                     preload = false;
+                    gpu.restartHistory();
                     continue;
                 }
                 if (!stream.uploads) {
@@ -409,10 +507,14 @@ int run(const Options& o, SDL_Window* window) {
             }
         }
         const auto& cam = flight.cam;
-        auto uniforms = frameOf(cam, w, h, flight.time, flight.hour, o.exposure, flight.debug);
+        auto uniforms = frameOf(cam, w, h, flight.worldTime, flight.hour, o.exposure, flight.debug);
         if (!detail.empty())
             uniforms.eye.w = detailExtent;
         uniforms.grid.w = heights.empty() ? 0.f : 1.f;
+        uniforms.bay.w = bay.empty() ? 0.f : 1.f;
+        uniforms.shadow.w = o.shadows ? 1.f : 0.f;
+        if (!o.trees)
+            uniforms.surfaceOrigin.w = -1.f;
         uniforms.stream.y = float(stream.resident);
         uniforms.stream.w = flight.clouds ? 1.f : 0.f;
         auto patches = visiblePatches(uniforms, o.cull);
@@ -424,41 +526,49 @@ int run(const Options& o, SDL_Window* window) {
                 flight.globe->anchor)
                 finder.destination.reset();
         }
-        HudStats stats{.width = w,
-                       .height = h,
-                       .latitude = geo.lat,
-                       .longitude = geo.lon,
-                       .altitudeM = geo.alt,
-                       .speedMps = flight.speedReadout,
-                       .headingDeg = cam.yaw / rad,
-                       .fps = metrics.fps,
-                       .cpuMs = metrics.cpu,
-                       .gpuMs = metrics.gpu,
-                       .triangles = patches.size() * patchSide * patchSide * 2,
-                       .memoryMiB = gpu.memoryMiB(),
-                       .autoplay = flight.autoplay,
-                       .help = flight.help,
-                       .creditsOnly = !flight.showHud && !finder.open,
-                       .swiss = !detail.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
-                                std::abs(geo.lon - centerLon) < 9,
-                       .orbit = flight.orbit.has_value(),
-                       .globe = flight.globe.has_value(),
-                       .streaming = bool(tiles),
-                       .online = stream.online,
-                       .view = flight.view,
-                       .debug = flight.debug,
-                       .resident = stream.resident,
-                       .wanted = stream.wanted,
-                       .matched = stream.matched,
-                       .zoom = stream.zoom,
-                       .queued = stream.io.queued + stream.io.active + stream.io.ready,
-                       .localHour = flight.localTime(),
-                       .uploads = stream.uploads,
-                       .failures = stream.io.failures,
-                       .clouds = flight.clouds,
-                       .search = finder.open ? &finder.places : nullptr,
-                       .traveling = flight.journey.has_value(),
-                       .destination = finder.destination ? &*finder.destination : nullptr};
+        HudStats stats{
+            .width = w,
+            .height = h,
+            .latitude = geo.lat,
+            .longitude = geo.lon,
+            .altitudeM = geo.alt,
+            .speedMps = flight.speedReadout,
+            .headingDeg = cam.yaw / rad,
+            .fps = metrics.fps,
+            .cpuMs = metrics.cpu,
+            .gpuMs = metrics.gpu,
+            .triangles = patches.size() * patchSide * patchSide * 2 + gpu.objects().triangles,
+            .memoryMiB = gpu.memoryMiB(),
+            .autoplay = flight.autoplay,
+            .paused = flight.paused,
+            .tourSeconds = flight.time,
+            .help = flight.help,
+            .creditsOnly = !flight.showHud && !finder.open,
+            .swiss = !detail.empty() && geo.alt < 420000 && std::abs(geo.lat - centerLat) < 7 &&
+                     std::abs(geo.lon - centerLon) < 9,
+            .bay = !bay.empty() && geo.alt < 420000. && std::abs(geo.lat - bayLat) < 3. &&
+                   std::abs(geo.lon - bayLon) < 4.,
+            .forest = o.trees && uniforms.site.w > 0 && geo.alt < 12000.,
+            .orbit = flight.orbit.has_value(),
+            .target = flight.orbit && flight.orbit->object ? flight.orbit->object->name : std::string_view{},
+            .targetM = flight.orbit && flight.orbit->object ? geographic(flight.orbit->focus).alt : 0.,
+            .globe = flight.globe.has_value(),
+            .streaming = bool(tiles),
+            .online = stream.online,
+            .view = flight.view,
+            .debug = flight.debug,
+            .resident = stream.resident,
+            .wanted = stream.wanted,
+            .matched = stream.matched,
+            .zoom = stream.zoom,
+            .queued = stream.io.queued + stream.io.active + stream.io.ready,
+            .localHour = flight.localTime(),
+            .uploads = stream.uploads,
+            .failures = stream.io.failures,
+            .clouds = flight.clouds,
+            .search = finder.open ? &finder.places : nullptr,
+            .traveling = flight.journey.has_value(),
+            .destination = finder.destination ? &*finder.destination : nullptr};
         auto vertices = makeHud(stats);
         if (!preload && !window && frame + 1 == end)
             shot = o.still;
@@ -466,6 +576,17 @@ int run(const Options& o, SDL_Window* window) {
             char name[48];
             std::snprintf(name, sizeof(name), "frame-%06d.png", frame);
             shot = o.sequence / name;
+        }
+        // Independent PNGs resolve the complete subpixel pattern at one
+        // recorded camera pose. A seek and the corresponding sequence frame
+        // must use identical inputs regardless of previous camera motion.
+        if (!preload && !window && !shot.empty() && !o.msaa) {
+            gpu.restartHistory();
+            for (int k = 0; k < 7; ++k) {
+                gpu.draw(uniforms, patches, {}, {}, tiles.get());
+                if (tiles)
+                    tiles->submitted();
+            }
         }
         auto t = gpu.draw(uniforms, patches, vertices, shot, tiles.get(),
                           (!preload && raw.is_open()) ? &raw : nullptr);
@@ -476,6 +597,8 @@ int run(const Options& o, SDL_Window* window) {
         if (preload)
             continue;
         const bool saved = !shot.empty() || raw.is_open();
+        if (saved && poses.is_open())
+            recordPose(poses, sequence ? frame : 0, flight, geo, {w, h}, o.exposure);
         shot.clear();
         const double wall = ms(Clock::now() - begin), work = std::max(0., wall - t.waitMs);
         if (window && frame > 0) {
@@ -489,8 +612,10 @@ int run(const Options& o, SDL_Window* window) {
             updateStart = Clock::now();
         if (!saved)
             metrics.update(work, t.gpuMs);
-        if (o.bench && frame >= warmup) {
+        if ((o.bench || (window && o.frames)) && frame >= warmup) {
             triangles += patches.size() * patchSide * patchSide * 2;
+            if (!o.trace.empty())
+                trace.push_back({flight.time, geo, patches.size(), stream.uploads, stream.resident});
             frameMs.push_back(wall);
             cpuMs.push_back(work);
             if (t.gpuMs > 0)
@@ -499,7 +624,26 @@ int run(const Options& o, SDL_Window* window) {
         ++frame;
     }
     auto remaining = gpu.idle();
+    if (poses.is_open()) {
+        poses.close();
+        if (!poses)
+            throw std::runtime_error("Could not write camera poses");
+    }
     const double elapsed = ms(Clock::now() - sampleStart);
+    auto scene = gpu.objects();
+    if (scene.triangles)
+        std::printf("Objects: %u buildings (%u detailed), %u trees, %u cars, %u boats, %u casters, %u "
+                    "triangles, %u overflows\n",
+                    scene.buildings, scene.full, scene.trees, scene.cars, scene.boats, scene.casters,
+                    scene.triangles, scene.overflows);
+    auto peak = gpu.peaks();
+    if ((o.bench || o.frames > 1) && peak.triangles)
+        std::printf("Peak objects: %u buildings, %u trees, %u cars, %u boats, %u casters, %u triangles | %u "
+                    "total overflows\n",
+                    peak.buildings, peak.trees, peak.cars, peak.boats, peak.casters, peak.triangles,
+                    peak.overflows);
+    if (o.validation && peak.overflows)
+        throw std::runtime_error("Truncated GPU instance list");
     if (tiles) {
         auto s = tiles->stats();
         std::printf("Tiles: %d/%d requested resident | %d/%d slots | %llu loaded, %llu evicted | %llu "
@@ -511,6 +655,25 @@ int run(const Options& o, SDL_Window* window) {
     }
     if (o.bench) {
         gpuMs.insert(gpuMs.end(), remaining.begin(), remaining.end());
+        if (!o.trace.empty()) {
+            // Query results arrive in submission order after the two frames
+            // in flight. Join them after draining the queue, outside timing.
+            std::ofstream csv(o.trace);
+            bool timed = gpuMs.size() == trace.size();
+            csv << "frame,route_s,lat,lon,alt_m,patches,uploads,resident,cpu_ms,host_ms,gpu_ms\n";
+            csv << std::setprecision(12);
+            for (size_t i = 0; i < trace.size(); i++) {
+                const auto& f = trace[i];
+                csv << i << ',' << f.second << ',' << f.eye.lat << ',' << f.eye.lon << ',' << f.eye.alt << ','
+                    << f.patches << ',' << f.uploads << ',' << f.resident << ',' << cpuMs[i] << ','
+                    << frameMs[i] << ',';
+                if (timed)
+                    csv << gpuMs[i];
+                csv << '\n';
+            }
+            if (!csv.flush())
+                throw std::runtime_error("Could not write " + o.trace.string());
+        }
         std::printf("Average submitted terrain triangles: %.0f\n", double(triangles) / o.bench);
         std::printf("Offscreen, %d frames, %ux%u: %.1f fps | CPU p50 %.3f ms | GPU p50 %.3f ms p99 %.3f ms | "
                     "host p99 %.3f ms\n",
@@ -518,7 +681,12 @@ int run(const Options& o, SDL_Window* window) {
                     percentile(gpuMs, .5), percentile(gpuMs, .99), percentile(frameMs, .99));
     } else if (window) {
         std::printf("%d window frames in %.2f s, %.1f fps", frame, elapsed * .001, 1000. * frame / elapsed);
-        if (metrics.gpu > 0)
+        if (o.frames && !cpuMs.empty()) {
+            gpuMs.insert(gpuMs.end(), remaining.begin(), remaining.end());
+            std::printf(" | CPU p50 %.3f ms | GPU p50 %.3f ms p99 %.3f ms | host p99 %.3f ms",
+                        percentile(cpuMs, .5), percentile(gpuMs, .5), percentile(gpuMs, .99),
+                        percentile(frameMs, .99));
+        } else if (metrics.gpu > 0)
             std::printf(", latest smoothed GPU %.2f ms", metrics.gpu);
         std::puts("");
     }

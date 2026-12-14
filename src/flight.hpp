@@ -17,13 +17,15 @@ struct Flight {
     std::optional<Journey> journey;
     std::optional<double> fov;
     int view{}, debug{};
-    double time{}, hour{};
+    double time{}, hour{}, worldTime{};
+    bool paused{};
     bool autoplay{}, showHud{true}, help{}, cycle{}, clouds{true};
     double speed = 190, speedReadout{};
     Vec3 velocity{};
 
     explicit Flight(Terrain chart, int presetId = 5, double elapsed = 0);
     void preset(int id, double elapsed = 0);
+    void chapter(bool next);
     void overhead();
     void flyTo(Geo at, bool daylight = true);
     const Camera& tileCamera() const;

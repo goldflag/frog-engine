@@ -2,6 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "atmosphere.glsl"
 #include "pages.glsl"
+#include "bay.glsl"
+layout(constant_id = 2) const bool temporalTerrain = false;
 
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) flat in float lodLevel;
@@ -274,8 +276,8 @@ vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float dista
     }
     float night = 1. - smoothstep(-.2, .03, dot(normal, frame.sun.xyz));
     if (night > 0. && parent < 1.) {
-        result +=
-            (1. - parent) * nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, dot(normal, frame.sun.xyz));
+        result += (1. - parent) * nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a,
+                                            dot(normal, frame.sun.xyz), mapUV(angle), distanceM);
     }
     if (parent > .0001)
         result += parent * worldSurface(normal, ray, distanceM, false);
@@ -291,8 +293,12 @@ void main() {
     float reach = terrainReach();
     float mesh =
         (1. - smoothstep(.70 * reach, reach, away)) * (1. - smoothstep(170000., 420000., frame.eye.y));
+    // Tag analytic background in the intermediate alpha channel. This keeps
+    // the rasterizer's early depth rejection available even for these patches.
     if (mesh <= 0.) {
         color = displayColor(background(ray));
+        if (temporalTerrain)
+            color.a = 0.;
         return;
     }
     vec3 normal = groundNormal(localOffset);
@@ -302,15 +308,28 @@ void main() {
     float rangeM = length(vec2(away, worldPosition.y - frame.eye.y));
     vec3 surface = vec3(0.);
     float zoom = 0.;
-    if (local < 1.)
+    vec2 bay = bayPosition(angle);
+    float city = bayWeight(bay);
+    vec2 bayDx = dFdx(bay), bayDy = dFdy(bay);
+    if (local < 1. && city < 1.)
         surface = outsideAlps(angle, normal, ray, footprint, rangeM, zoom);
+    if (city > 0.) {
+        vec3 localBay = bayRadiance(bay, worldPosition.y, ray, rangeM, footprint, bayDx, bayDy);
+        surface = mix(surface, localBay, city);
+        zoom = mix(zoom, 16., city);
+    }
     if (local > 0.) {
         Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
         vec3 alps = surfaceRadiance(data, footprint, fine, ray);
         if (frame.sun.y < .04)
-            alps += nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y);
+            alps += nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y, mapUV(angle), rangeM);
         surface = mix(surface, alps, local);
         zoom = mix(zoom, 13. + 2. * fine, local);
+    }
+    if (frame.shadow.w > 0. && frame.site.w > 1. && rangeM < 6800.) {
+        vec2 chart = frame.site.xy + angle * vec2(frame.site.z, 6371000.);
+        float lit = visibility(vec3(chart.x, worldPosition.y, chart.y), vec3(0., 1., 0.));
+        surface *= mix(.44, 1., lit);
     }
     surface = cloudDeck(surface, ray, normal, rangeM);
     vec3 result = aerialPerspective(surface, ray, rangeM * .001, worldPosition.y * .001);

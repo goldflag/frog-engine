@@ -20,9 +20,9 @@ The key is Web Mercator XYZ with zoom 6–13, x increasing eastward and y increa
 | EOxCloudless 2016 | `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg` | Opaque sRGB RGBA8 |
 | [Terrain Tiles on AWS](https://registry.opendata.aws/terrain-tiles/) | `https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png` | [Terrarium](https://github.com/tilezen/joerd/blob/master/docs/formats.md#terrarium) converted to unsigned whole metres |
 
-Terrarium height in metres is `256 × R + G + B / 256 − 32768`. The decoder rounds to the nearest metre and clamps bathymetry to sea level. Imagery dates, elevation surveys and coastlines can differ among the layers.
+Terrarium height in metres is `256 × R + G + B / 256 − 32768`. The decoder rounds to the nearest metre and clamps bathymetry to sea level. At levels 11–13, the decoder also repairs paired positive and negative spikes surrounded by nearly flat terrain. The original bytes stay intact in the cache. This handles two corrupt patches north of Mount Fuji while preserving isolated summits. Imagery dates, elevation surveys and coastlines can differ among the layers.
 
-Each file is `{z}/{x}/{y}.frog` and has a 28-byte little-endian header. Its Python [encoder](starter.py) uses `struct.pack("<4s6I", b"FG01", z, x, y, jpeg_size, png_size, checksum)`. The payload is the original JPEG followed by the original PNG. The checksum is 32-bit FNV-1a over the payload, starting at 2166136261. Each source body is limited to 512 KiB. Both images must decode at the expected size before publication by atomic rename.
+Each file is `{z}/{x}/{y}.frog` and has a 28-byte little-endian header. Its Python [encoder](starter.py) uses `struct.pack("<4s6I", b"FG01", z, x, y, jpeg_size, png_size, checksum)`. The payload is the original colour image followed by the Terrarium PNG. Over open water EOX may send indexed PNG data for a request ending in `.jpg`. The decoder accepts JPEG and PNG and expands the image to RGBA. The checksum is 32-bit FNV-1a over the payload, starting at 2166136261. Each source body is limited to 512 KiB. Both images must decode at the expected size before publication by atomic rename.
 
 ## Checks
 

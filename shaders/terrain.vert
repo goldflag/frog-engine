@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "pages.glsl"
+#include "district.glsl"
 
 layout(location = 0) in vec4 grid;
 layout(set = 0, binding = 1) uniform sampler2D heights;
@@ -58,8 +59,12 @@ void main() {
             h = mix(h, textureLod(detailHeight, p / frame.eye.w + .5, detailMip).r * 65535., fine);
         }
     }
-    if (weight < 1.)
+    vec2 bay = bayPosition(angle);
+    float city = bayWeight(bay);
+    if (weight < 1. && city < 1.)
         h = mix(streamedHeight(angle, dist), h, weight);
+    if (city > 0.)
+        h = mix(h, bayHeight(bay, max(0., log2(max(1., d) / 2350.))), city);
     worldPosition = vec3(p.x, h, p.y);
     lodLevel = grid.w;
     geoDelta = angle;

@@ -4,6 +4,29 @@ namespace {
 using namespace test_tiles;
 constexpr TileKey alps{10, 534, 362};
 
+void checkSpikes() {
+    TilePixels page{{12, 3626, 1615}, {}, std::vector<uint16_t>(256 * 256, 834)};
+    constexpr int spike = 94 * 256 + 212;
+    page.heights[spike - 1] = 0;
+    page.heights[spike] = 2176;
+    page.heights[spike + 256] = 1417;
+    page.heights[spike + 512 + 1] = 1671;
+    page.heights[spike + 768 + 1] = 165;
+    page.heights[spike - 3] = 887;
+    page.heights[spike + 20] = 2200;
+    for (int x = 0; x < 256; ++x)
+        page.heights[256 * 140 + x] = 2990;
+    auto original = page.heights;
+    page.key.z = 10;
+    page.repairElevationSpikes();
+    require(page.heights == original, "retain coarse elevation changes");
+    page.key.z = 12;
+    page.repairElevationSpikes();
+    for (int i : {spike - 1, spike, spike + 256, spike + 512 + 1, spike + 768 + 1})
+        original[i] = 834;
+    require(page.heights == original, "repair paired overshoot only, preserving ridge and isolated peak");
+}
+
 void checkSeed() {
     Scratch root;
     auto packaged = root.path / "starter";
@@ -25,6 +48,12 @@ void checkSeed() {
     require(s.hits == 1 && s.failures == 0 && !s.queued && !s.active && !s.bytes && !s.downloads,
             "deduplication and key range");
     require(!fs::exists(cache) && fs::last_write_time(file) == stamp, "read-only replay");
+    const TileKey ocean[]{{10, 161, 397}};
+    write(path(packaged, ocean[0]), fixture(ocean[0], true));
+    io.request(ocean);
+    waitFor([&] { return io.stats().ready == 1; }, "indexed photo over sea");
+    auto sea = io.pop();
+    require(sea && sea->rgba.front() == 132 && sea->rgba.back() == 255, "indexed photo expansion");
 }
 
 void checkInvalid() {
@@ -148,6 +177,7 @@ void checkLive() {
 
 int main(int argc, char** argv) {
     try {
+        checkSpikes();
         checkSeed();
         checkInvalid();
         checkPriorities();

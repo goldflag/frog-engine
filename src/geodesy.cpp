@@ -71,6 +71,19 @@ double globalHeight(std::span<const uint16_t> grid, Geo at) {
     return std::lerp(row(j), row(j + 1), y - j);
 }
 double Terrain::surface(Geo at, double distance) const {
+    if (!bay.empty()) {
+        auto p = bayChart(at);
+        double edge = std::max(std::abs(p.x), std::abs(p.z));
+        if (edge < 12200.) {
+            double h = elevation(bay, p.x, p.z, bayExtent) * .1;
+            if (edge <= 10800.)
+                return h;
+            double base = globalHeight(planet, at);
+            if (pages)
+                base = pages->sample(at, distance, base);
+            return std::lerp(h, base, smooth(10800., 12200., edge));
+        }
+    }
     Vec3 p = chart(at);
     double edge = std::max(std::abs(p.x), std::abs(p.z));
     double base = 0;

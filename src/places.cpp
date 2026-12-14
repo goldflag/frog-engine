@@ -1,4 +1,5 @@
 #include "places.hpp"
+#include "landmarks.hpp"
 #include <algorithm>
 #include <fstream>
 #include <cstdlib>
@@ -99,10 +100,17 @@ void Places::refresh() {
             records.push_back({std::move(place), std::move(key)});
         };
         add({"Eiger", "Switzerland", {46.5775, 8.005, 12400}});
+        auto pins = landmarkPins();
+        auto addPin = [&](LandmarkPin pin) { add({std::string(pin.name), "San Francisco", pin.target}); };
+        addPin(pins.front());
         add({"Lake Como", "Italy", {45.988, 9.261, 19900}});
         add({"Mount Fuji", "Japan", {35.361, 138.727, 18500}});
         add({"Grand Canyon", "United States", {36.1, -112.11, 20700}});
         add({"Mount Everest", "Nepal / Tibet", {27.988, 86.925, 24000}});
+        add({"Financial District", "San Francisco", {37.793, -122.401, 1900}});
+        add({"Golden Gate Park", "San Francisco", {37.7695, -122.477, 3000}});
+        for (size_t i = 1; i < pins.size(); ++i)
+            addPin(pins[i]);
         std::ifstream source(file);
         std::string line;
         while (std::getline(source, line)) {

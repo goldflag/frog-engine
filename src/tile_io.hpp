@@ -19,6 +19,8 @@ struct TilePixels {
     TileKey key;
     std::vector<uint8_t> rgba;     // sRGB imagery, opaque
     std::vector<uint16_t> heights; // metres above sea level
+
+    void repairElevationSpikes();
 };
 
 struct TileIoStats {

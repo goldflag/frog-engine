@@ -64,8 +64,18 @@ std::optional<Orbit> Orbit::pick(const Camera& cam, Terrain terrain, double x, d
     const double disc = toward * toward + r * r - dot(cam.eye, cam.eye);
     if (disc < 0 || toward + std::sqrt(disc) < 0)
         return std::nullopt;
+    auto picked = [&](double distance, std::optional<ObjectHit> hit = {}) {
+        Vec3 focus = cam.eye + ray * distance;
+        auto d = tangent(geographic(focus)).local(ray);
+        return Orbit{
+            focus, std::hypot(d.x, d.z) > 1e-8 ? heading(d) : cam.yaw, elevationAngle(d), distance, distance,
+            hit};
+    };
+    auto solid = terrain.objects ? terrain.objects->intersect(cam.eye, ray) : std::nullopt;
     double lo = std::max(0., toward - std::sqrt(disc));
     double end = std::min(toward + std::sqrt(disc), std::max(toward, 0.) + 450000.);
+    if (solid)
+        end = std::min(end, solid->distance);
     auto clearance = [&](double t) {
         auto p = geographic(cam.eye + ray * t);
         return p.alt - terrain.surface(p, t);
@@ -87,10 +97,10 @@ std::optional<Orbit> Orbit::pick(const Camera& cam, Terrain terrain, double x, d
             else
                 hi = mid;
         }
-        Vec3 focus = cam.eye + ray * hi;
-        auto d = tangent(geographic(focus)).local(ray);
-        return Orbit{focus, std::hypot(d.x, d.z) > 1e-8 ? heading(d) : cam.yaw, elevationAngle(d), hi, hi};
+        return picked(hi);
     }
+    if (solid)
+        return picked(solid->distance, solid);
     return std::nullopt;
 }
 void Orbit::drag(double dx, double dy) {
@@ -106,7 +116,7 @@ void Orbit::apply(Camera& cam, Terrain terrain, double dt) {
     auto basis = tangent(at);
     // Lift the flight camera above the horizon as the focus recedes.
     double tilt = std::lerp(pitch, std::min(pitch, -12. * rad), smooth(25000., 650000., range));
-    auto target = basis.up * (radius + terrain.surface(at, range));
+    auto target = object ? focus : basis.up * (radius + terrain.surface(at, range));
     cam.eye = target - basis.world(localForward(yaw, tilt)) * range;
     cam.yaw = yaw;
     cam.constrain(terrain);
@@ -117,6 +127,8 @@ Globe::Globe(const Camera& cam) : altitude(geographic(cam.eye).alt), goal(altitu
 }
 void Globe::grab(const Camera& cam, Terrain terrain, double u, double v, double ratio) {
     move(u, v, ratio);
+    // Map panning follows the ground, even when a roof crosses the pointer.
+    terrain.objects = nullptr;
     if (auto hit = Orbit::pick(cam, terrain, u, v, ratio))
         anchor = geographic(hit->focus);
     else

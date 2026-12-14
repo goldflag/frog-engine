@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <string_view>
 
 namespace frog {
 class Places;
@@ -22,7 +23,11 @@ struct HudStats {
     double fps{}, cpuMs{}, gpuMs{-1};             // non-positive readings display as unavailable
     std::uint64_t triangles{};
     double memoryMiB{}; // renderer allocations
-    bool autoplay{}, help{}, creditsOnly{}, swiss{}, orbit{};
+    bool autoplay{}, paused{};
+    double tourSeconds{};
+    bool help{}, creditsOnly{}, swiss{}, bay{}, forest{}, orbit{};
+    std::string_view target;
+    double targetM{};
     bool globe{}, streaming{}, online{};
     int view{}, debug{}, resident{}, wanted{}, matched{}, zoom{}, queued{};
     double localHour{}; // local solar time

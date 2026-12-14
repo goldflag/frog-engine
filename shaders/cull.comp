@@ -1,0 +1,148 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "district.glsl"
+#include "pages.glsl"
+layout(local_size_x = 64) in;
+#include "visible.glsl"
+layout(set = 0, binding = 1) uniform sampler2D alpsHeight;
+layout(set = 0, binding = 4) uniform sampler2D swissHeight;
+struct Group {
+    vec4 sphere;
+    uvec4 range;
+};
+layout(set = 0, binding = 19, std430) readonly buffer Groups {
+    Group groups[];
+};
+bool visible(vec3 rel, float r) {
+    float z = dot(rel, frame.forwardTime.xyz);
+    if (z + r < frame.viewport.w)
+        return false;
+    vec2 q = abs(vec2(dot(rel, frame.rightTan.xyz), dot(rel, frame.upTan.xyz)));
+    vec2 t = vec2(frame.rightTan.w, frame.upTan.w);
+    return all(lessThanEqual(q, z * t + r * sqrt(vec2(1.) + t * t)));
+}
+bool caster(vec3 p, float r) {
+    vec2 delta = abs(lightOffset(p));
+    return frame.shadow.w > 0. && max(delta.x, delta.y) < .5 + frame.shadow.z * r / frame.sun.y;
+}
+void mark(uint bin, uint item) {
+    atomicOr(bits[batches[bin].mask + (item >> 5)], 1u << (item & 31u));
+}
+void structure(uint idx, bool mainPass, bool shadowPass) {
+    Building b = buildings[idx];
+    vec3 p = b.center.xyz;
+    p.y = (p.y + b.base) * .5;
+    float radius = b.center.w;
+    vec3 rel = relativePoint(p);
+    float distanceM = length(rel);
+    float texel = 2. * max(.1, distanceM - radius) * frame.upTan.w / frame.viewport.y;
+    if (mainPass && visible(rel, radius) && distanceM < 30000. + radius && radius > texel * 1.18 &&
+        (b.center.y - b.base) > texel * .82) {
+        // Exact outlines for large silhouettes and close work. Small houses
+        // reduce to oriented boxes before they fall below the pixel budget.
+        uint bin = (texel > .85 && radius < texel * 7.5) ? 0u : b.mesh.w;
+        mark(bin, idx);
+        if (b.roof.z > 1.7 && texel < min(2.1, b.roof.z * .136))
+            mark(15u, idx);
+    }
+    if (shadowPass && caster(p, radius)) {
+        mark(16u + b.mesh.w, idx);
+        if (b.roof.z > 2.5 && texel < min(2.1, b.roof.z * .136))
+            mark(31u, idx);
+    }
+}
+float baseHeight(vec2 p, float dist) {
+    if (frame.site.w == 1.)
+        return bayHeight(p, 0.);
+    if (frame.site.w == 2.) {
+        float h = textureLod(alpsHeight, p / frame.world.x + .5, max(0., log2(max(1., dist) / 7800.))).r;
+        float f = swissWeight(p, dist);
+        if (f > 0.)
+            h = mix(h, textureLod(swissHeight, p / 24576. + .5, max(0., log2(max(1., dist) / 2400.))).r, f);
+        return h * 65535.;
+    }
+    if (frame.stream.y == 0.)
+        return -100.;
+    vec2 angle = (p - frame.site.xy) / vec2(frame.site.z, 6371000.);
+    vec2 mt = mercatorOffset(angle);
+    float lod = pageLimit(angle, max(frame.viewport.z, dist / 1152.));
+    float h = 0., weight = 1.;
+    for (int z = min(13, int(ceil(lod))); z >= 6 && weight > .0001; --z) {
+        PageSample page;
+        if (!lookup(mt, z, lod, page))
+            continue;
+        h += weight * page.weight * textureLod(pageHeight, page.uv, 0.).r;
+        weight *= 1. - page.weight;
+    }
+    if (weight > .06)
+        return -100.;
+    return (h + weight * textureLod(earthDEM, mapUV(angle), 0.).r) * 65535.;
+}
+void vegetation(uint i, bool mainPass, bool shadowPass, float planted) {
+    uvec2 tree = crowns[i];
+    vec2 pos = crownXZ(tree.x);
+    float scale = crownHeight(tree.y);
+    float away = length(pos - frame.site.xy);
+    if (away > 6600. && !shadowPass)
+        return;
+    if (frame.site.w == 1. && max(abs(pos.x), abs(pos.y)) > 10800.)
+        return;
+    float h = planted > 0. ? planted : baseHeight(pos, away);
+    if (h < .35)
+        return;
+    vec3 p = vec3(pos.x, h + .5 * scale, pos.y);
+    vec3 rel = relativePoint(p);
+    float distanceM = length(rel);
+    // A stable rank thins the canopy gradually as the crown shrinks. The
+    // satellite photo retains the forest beyond the last resolvable tree.
+    float rank = float(tree.y >> 16) * (1. / 65536.);
+    float cutoff = scale * frame.viewport.y / ((3.2 + 5.6 * rank) * frame.upTan.w);
+    uint treeID = i - selection.firstTree;
+    if (mainPass && distanceM < min(4500. + 2000. * rank, cutoff) && visible(rel, scale)) {
+        uint bin = distanceM < 190. + 100. * rank ? 14u : (distanceM < 820. + 270. * rank ? 13u : 12u);
+        bits[selection.heights + treeID] = floatBitsToUint(h);
+        mark(bin, treeID);
+    }
+    if (shadowPass && caster(p, scale * .65)) {
+        bits[selection.heights + treeID] = floatBitsToUint(h);
+        mark(28u, treeID);
+    }
+}
+void main() {
+    Group g = groups[selection.firstGroup + gl_WorkGroupID.x];
+    bool forest = g.range.z != 0;
+    vec3 p = g.sphere.xyz;
+    float radius = g.sphere.w;
+    float away = length(p.xz - frame.site.xy);
+    if (forest) {
+        if (frame.surfaceOrigin.w < 0. || frame.eye.y > 11200.)
+            return;
+        if (away > 6900.)
+            return;
+        if (frame.site.w == 1.) {
+            p.y = 165.;
+            radius += 165.;
+        } else {
+            float terrain = baseHeight(p.xz, away);
+            // Use a local height bound for the steep charts. Fall back to a
+            // broad interval on the edges of a streaming page.
+            if (terrain >= 0.) {
+                p.y = terrain;
+                radius += 530.;
+            } else {
+                p.y = 2150.;
+                radius += 2150.;
+            }
+        }
+    }
+    bool mainPass = visible(relativePoint(p), radius) && (!forest || away < 6790.);
+    bool shadowPass = caster(p, radius);
+    if (!mainPass && !shadowPass)
+        return;
+    for (uint i = gl_LocalInvocationID.x; i < g.range.y; i += 64u) {
+        if (forest)
+            vegetation(g.range.x + i, mainPass, shadowPass, uintBitsToFloat(g.range.w));
+        else
+            structure(g.range.x + i, mainPass, shadowPass);
+    }
+}

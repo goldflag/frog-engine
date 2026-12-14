@@ -15,6 +15,9 @@ std::vector<uint16_t> loadHeights(const std::filesystem::path&, const std::strin
 struct Size {
     uint32_t width{}, height{};
 };
+struct SceneStats {
+    uint32_t buildings{}, full{}, trees{}, casters{}, triangles{}, overflows{}, cars{}, boats{};
+};
 struct DrawTime {
     double gpuMs{-1}, waitMs{};
     bool drawn{};
@@ -26,11 +29,16 @@ class Gpu {
 
   public:
     Gpu(SDL_Window* window, Size, Terrain, const std::filesystem::path& data,
-        const std::filesystem::path& shaders, bool vsync, bool validation);
+        const std::filesystem::path& shaders, bool vsync, bool validation, unsigned msaa = 0,
+        bool traffic = true, bool trees = true, bool pick = false);
     ~Gpu();
+    void restartHistory();
     void resize(Size);
     Size size() const;
     double memoryMiB() const;
+    SceneStats objects() const;
+    SceneStats peaks() const;
+    const ObjectLayer* objectLayer() const;
     void reload();
     std::vector<double> idle();
     DrawTime draw(const Frame&, std::span<const Patch>, std::span<const HudVertex>,

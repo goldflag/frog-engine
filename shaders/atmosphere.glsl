@@ -22,7 +22,7 @@ vec3 lattice(vec2 p) {
 }
 
 vec3 viewRay() {
-    vec2 p = gl_FragCoord.xy * (2.0 / frame.viewport.xy) - 1.0;
+    vec2 p = (gl_FragCoord.xy - frame.sampleInfo.xy) * (2.0 / frame.viewport.xy) - 1.0;
     return normalize(frame.forwardTime.xyz + p.x * frame.rightTan.w * frame.rightTan.xyz -
                      p.y * frame.upTan.w * frame.upTan.xyz);
 }
@@ -64,6 +64,16 @@ vec3 airAt(vec3 surface, vec3 ray, vec2 column, float scatterHeight, float sunAn
     vec3 molecular = rayleigh * column.x / max(optical, vec3(1e-6));
     vec3 phase = mix(vec3(aerosolPhase), vec3(molecularPhase), molecular);
     vec3 radiance = 1.47 * phase * sunlightAt(scatterHeight, sunAngle) + 0.61 * skyAt(sunAngle);
+    // Light scattered back into the low air above the city. Use the
+    // same optical column on geometry and sky rays to keep the horizon continuous.
+    if (frame.bay.w > 0. && sunAngle < .01 && frame.eye.y < 9600.) {
+        vec2 center = vec2(2600., 800.) - frame.bay.xy;
+        float along = clamp(dot(center, ray.xz), 0., 14500.);
+        float glow = 1. - smoothstep(3500., 18000., length(center - along * ray.xz));
+        glow *= exp(-max(.0, ray.y) * 4. - frame.eye.y * .00047);
+        glow *= 1. - smoothstep(-.19, .01, sunAngle);
+        radiance += glow * vec3(.040, .024, .024);
+    }
     return surface * trans + radiance * (1.0 - trans) * (0.78 + 0.22 * trans.g);
 }
 
@@ -120,8 +130,20 @@ float ocean(vec3 rgb, float h) {
 vec3 blueWater(vec3 rgb) {
     return vec3(.002, .016, .058) + min(rgb * vec3(.4, .68, .82), vec3(.025, .18, .26));
 }
-vec3 nightGlow(float value, float sun) {
+vec3 nightGlow(float value, float sun, vec2 uv, float distanceM) {
     float energy = value * value * (.22 + .78 * value);
+    if (sun < .04 && frame.eye.y < 56000. && value > .005) {
+        // Orbital radiance covers kilometres per texel. At flight height
+        // resolve the field into scattered lights instead of lighting every
+        // hillside continuously. Blend to its mean below pixel resolution.
+        vec2 grid = uv * vec2(524288., 262144.);
+        vec2 d = fract(grid) - .5;
+        float subpixel = smoothstep(14., 84., distanceM * 2. * frame.upTan.w / frame.viewport.y);
+        float level = hash12(floor(grid));
+        float lamp = smoothstep(.58, .95, level) * exp(-dot(d, d) * 26.);
+        float local = .009 + mix(lamp, .028, subpixel);
+        energy *= mix(local, 1., smoothstep(3500., 56000., frame.eye.y));
+    }
     return vec3(1., .54, .18) * energy * (1. - smoothstep(-.20, .04, sun)) * .78;
 }
 // The same tile pyramid spans both paths. At continental scales the planet
@@ -188,7 +210,7 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
         ground += water * (daylight * ripple * (.26 + .74 * pow(1. - facing, 2.)) +
                            ambient * .17 * pow(1. - facing, 3.));
     }
-    return ground + nightGlow(photo.a, noon);
+    return ground + nightGlow(photo.a, noon, uv, distanceM);
 }
 
 vec3 cloudDeck(vec3 surface, vec3 ray, vec3 normal, float distanceM) {

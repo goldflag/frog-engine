@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>San Francisco · Frog Engine flight profile</title>
+<style>
+:root { color-scheme: dark; --ink: #f2f6f7; --muted: #9baeb7; --line: #29363e; --lime: #c5f575; --amber: #ffad6e; --panel: #111b23 }
+* { box-sizing: border-box }
+body { margin: 0; background: #0b1218; color: var(--ink); font: 14px/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums }
+main { max-width: min(1500px, max(1040px, 238vh - 850px)); margin: auto; padding: 0 28px 14px }
+header, .rail, .data, .legend, footer { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+header { padding: 15px 0; flex-wrap: wrap }
+h1 { margin: 0; font-size: 24px; font-weight: 610; letter-spacing: -.04em; display: flex; gap: 13px; align-items: center }
+h1 svg { color: var(--lime); width: 34px }
+h1 span { color: var(--muted); font-weight: 430; font-size: 16px; letter-spacing: -.02em; border-left: 1px solid #394650; padding-left: 14px }
+#device { color: var(--muted); font-size: 12px }
+.screen { display: grid; grid-template-columns: minmax(0,1fr) clamp(275px,25%,340px); gap: 16px }
+video { width: 100%; aspect-ratio: 16/9; display: block; background: #05090b; border-radius: 9px; object-fit: contain }
+aside, .timing { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; overflow: hidden }
+aside { position: relative }
+.rail { height: 42px; border-bottom: 1px solid var(--line); padding: 0 15px }
+.rail span, .data small, footer, .legend, .metrics small { font-size: 12px; color: var(--muted) }
+nav { position: absolute; inset: 42px 0 0; display: grid; grid-auto-rows: minmax(28px,1fr); overflow-y: auto; scrollbar-width: thin; scrollbar-color: #44535b transparent }
+button { font: inherit; color: inherit; background: transparent; cursor: pointer; border: none }
+nav button { display: grid; grid-template-columns: 35px auto 39px; width: 100%; align-items: center; gap: 4px; text-align: left; padding: 3px 12px; font-size: 12.5px; line-height: 1.3 }
+nav button span:first-child, nav button span:last-child { font-size: 12px; color: var(--muted) }
+nav button span:last-child { text-align: right }
+nav button:hover { background: #1b2b36 }
+nav button[aria-current] { background: #23352c; box-shadow: inset 3px 0 var(--lime) }
+nav button[aria-current] span { color: var(--lime) }
+button:focus-visible, canvas:focus-visible { outline: 2px solid var(--lime); outline-offset: -2px }
+.metrics { display: grid; grid-template-columns: repeat(5,1fr); margin: 15px 0 }
+.metrics div { padding: 0 18px; border-left: 1px solid var(--line) }
+.metrics div:first-child { padding-left: 0; border: none }
+.metrics b { display: block; letter-spacing: -.035em; font-size: 22px; font-weight: 550 }
+.metrics div:first-child b { color: var(--lime) }
+.timing { padding: 13px 16px 11px }
+.data, .legend { flex-wrap: wrap; justify-content: flex-start }
+.data { gap: 6px 20px; font-size: 13px }
+.data small { margin-right: 5px }
+#clock { color: var(--lime); font-family: ui-monospace, monospace }
+.data button { font-size: 12px; border: 1px solid #40515c; border-radius: 6px; padding: 4px 10px }
+#restart { margin-left: auto }
+.data button:hover { background: #233440 }
+canvas { width: 100%; height: 122px; display: block; margin: 8px 0 2px; cursor: crosshair }
+.legend { gap: 5px 17px }
+.legend span::before { content: ""; display: inline-block; width: 12px; height: 3px; margin: 0 6px 3px 0; background: var(--series) }
+.legend span:nth-child(1) { --series: var(--lime) }
+.legend span:nth-child(2) { --series: #597d90 }
+.legend span:nth-child(3) { --series: var(--amber) }
+footer { margin-top: 12px; align-items: flex-start; flex-wrap: wrap }
+footer a { color: var(--lime) }
+@media(max-height:820px) and (min-width:851px) {
+ header { padding: 10px 0 }
+ .metrics { margin: 9px 0 }
+}
+@media(max-width:930px) {
+ nav { grid-auto-rows: minmax(40px,1fr) }
+}
+@media(max-width:850px) {
+ main { padding: 0 14px 20px }
+ .screen { grid-template-columns: 1fr }
+ aside { height: 190px }
+ .metrics { grid-template-columns: repeat(3,1fr); gap: 14px 0 }
+ .metrics div:nth-child(4) { border: none; padding-left: 0 }
+ .metrics div { padding: 0 10px }
+ .metrics b { font-size: 18px }
+ #restart { margin-left: 0 }
+}
+@media(max-width:460px) {
+ h1 { font-size: 20px; gap: 9px }
+ h1 span { font-size: 13px; padding-left: 9px }
+ .metrics { grid-template-columns: 1fr 1fr }
+ .metrics div { border-left: none; padding-left: 0 }
+ .timing { padding: 12px }
+}
+</style>
+<main>
+<header>
+  <h1><svg viewBox="0 0 130 120" fill="currentColor" aria-label="Frog Engine"><path d="M7 101 57 21 72 45 62 61 57 53 26 101ZM39 101 83 33 124 101 103 101 83 67 61 101Z"/></svg>San Francisco <span>Flight profile</span></h1>
+  <div id="device"></div>
+</header>
+<div class="screen">
+  <video controls playsinline preload="auto" aria-label="San Francisco flight"></video>
+  <aside>
+    <div class="rail"><strong>Chapters</strong><span>Median GPU · ms</span></div>
+    <nav aria-label="Flight chapters"></nav>
+  </aside>
+</div>
+<section class="metrics" aria-label="Offscreen benchmark"></section>
+<section class="timing" aria-label="Frame times">
+  <div class="data">
+    <strong id="clock"></strong>
+    <span><small>GPU</small><span id="gpu"></span></span>
+    <span><small>CPU</small><span id="cpu"></span></span>
+    <span><small>Altitude</small><span id="alt"></span></span>
+    <span><small>Tile uploads</small><span id="uploads"></span></span>
+    <button id="restart">Play from start</button>
+    <button id="seek">Jump to slowest frame</button>
+  </div>
+  <canvas tabindex="0" role="slider" aria-label="GPU timeline in seconds" aria-valuemin="0"></canvas>
+  <div class="legend"><span>Median GPU</span><span>Peak</span><span>Over 16.7 ms</span>Click a peak to seek. Values above 33.3 ms reach the top.</div>
+</section>
+<footer>
+  <span id="note"></span><a id="movie">Open flight video ↗</a>
+</footer>
+</main>
+<script>
+"use strict";
+const profile = __PROFILE__;
+const $ = s => document.querySelector(s);
+const frames = profile.samples, chapters = profile.chapters, duration = frames.length / 60;
+const player = $('video'), rail = $('nav'), canvas = $('canvas'), pen = canvas.getContext('2d');
+const stamp = t => Math.floor(t / 60) + ':' + String(Math.floor(t) % 60).padStart(2, '0');
+const times = frames.map(row => row[0]).sort((a,b) => a-b);
+const percentile = (sorted,q) => sorted[Math.floor(sorted.length*q)];
+const units = x => x.toFixed(2) + ' ms';
+const slow = frames.findIndex(row => row[0] === times.at(-1));
+const number = x => x.toLocaleString('en-US');
+const limit = 1000 / 60;
+const clamp = value => Math.max(0,Math.min(frames.length-1,value));
+const current = () => clamp(Math.round(player.currentTime*60)-1);
+const seconds = i => (i+1)/60;
+let selected = -1, hover = null, bins = [], width = 0;
+$('#device').textContent = profile.device + '  ·  ' + profile.size;
+$('#movie').href = player.src = profile.movie;
+$('#note').textContent = 'Frog Engine  ·  Separate offscreen run of ' + number(frames.length) + ' frames. The film follows the same camera at 60 Hz.';
+for (const [caption,value] of [
+    ['Average throughput',profile.fps.toFixed(1) + ' fps'],
+    ['Median GPU',units(percentile(times, .5))],
+    ['99th percentile GPU',units(percentile(times, .99))],
+    ['GPU above 16.7 ms',number(times.filter(t => t>limit).length) + ' frames'],
+    ['Vulkan allocations',number(profile.allocation) + ' MiB']]) {
+  const box = document.createElement('div');
+  box.append(document.createElement('small'),document.createElement('b'));
+  box.firstChild.textContent = caption;
+  box.lastChild.textContent = value;
+  $('.metrics').append(box);
+}
+function seek(t) {
+  player.pause();
+  hover = null;
+  player.currentTime = Math.min(t,duration-1/60);
+  update();
+}
+chapters.forEach(([at,name],i) => {
+  const end = chapters[i+1]?.[0] ?? duration;
+  const section = frames.slice(Math.max(0,Math.round(at*60)-1),i+1===chapters.length ? frames.length : Math.round(end*60)-1);
+  const median = percentile(section.map(row => row[0]).sort((a,b) => a-b),.5);
+  const btn = document.createElement('button');
+  for (const text of [stamp(at),name,median.toFixed(2)]) {
+    const span = document.createElement('span');
+    span.textContent = text;
+    btn.append(span);
+  }
+  btn.onclick = () => seek(at);
+  rail.append(btn);
+});
+$('#seek').onclick = () => seek(seconds(slow));
+$('#restart').onclick = () => {seek(0); player.play()};
+const left = 47, topY = 5, bottom = 100, height = 122;
+const y = n => bottom - Math.min(n,limit*2) / (limit*2) * (bottom-topY);
+function resize() {
+  const scale = window.devicePixelRatio || 1;
+  width = Math.max(1,canvas.clientWidth-left-8);
+  canvas.width = Math.round(canvas.clientWidth*scale);
+  canvas.height = Math.round(height*scale);
+  pen.setTransform(scale,0,0,scale,0,0);
+  bins = [];
+  for (let x=0;x<width;x++) {
+    const start = Math.floor(x*frames.length/width), stop = Math.max(start+1,Math.floor((x+1)*frames.length/width));
+    const slice = frames.slice(start,stop).map(row => row[0]);
+    const peak = Math.max(...slice);
+    bins.push({peak,index:start+slice.indexOf(peak),median:percentile(slice.sort((a,b)=>a-b),.5)});
+  }
+  update();
+}
+function update() {
+  if (!bins.length) return;
+  const idx = hover ?? current(), [gpu,cpu,alt,lat,lon,uploads] = frames[idx];
+  const t = hover===null ? player.currentTime : seconds(idx);
+  const chapter = chapters.findLastIndex(([at]) => at<=player.currentTime);
+  if (selected!==chapter && chapter>=0) {
+    rail.children[selected]?.removeAttribute('aria-current');
+    selected = chapter;
+    const btn = rail.children[selected];
+    btn.setAttribute('aria-current','true');
+    if (btn.offsetTop<rail.scrollTop || btn.offsetTop+btn.offsetHeight>rail.scrollTop+rail.clientHeight)
+      rail.scrollTop = btn.offsetTop-rail.clientHeight/2;
+  }
+  $('#clock').textContent = stamp(t) + '.' + String(Math.floor(t*100)%100).padStart(2,'0');
+  $('#gpu').textContent = units(gpu);
+  $('#gpu').style.color = gpu>limit ? '#ffad6e':'inherit';
+  $('#cpu').textContent = units(cpu);
+  $('#alt').textContent = number(Math.round(alt))+' m';
+  $('#alt').title = lat.toFixed(5)+', '+lon.toFixed(5);
+  $('#uploads').textContent = uploads;
+  canvas.setAttribute('aria-valuenow',t.toFixed(2));
+  canvas.setAttribute('aria-valuetext',stamp(t)+' · GPU '+units(gpu));
+  pen.clearRect(0,0,canvas.clientWidth,height);
+  pen.font = '11px system-ui';
+  for (const n of [0,limit/2,limit,limit*2]) {
+    pen.fillStyle = '#9baeb7';
+    pen.fillText(n.toFixed(1),2,y(n)+4);
+    pen.fillStyle = n===limit ? '#765643' : '#30404b';
+    pen.fillRect(left,y(n),width,1);
+  }
+  for (let n=0;n<duration;n+=width<550?60:30) {
+    const pos = left+n/duration*width;
+    pen.fillStyle = '#9baeb7';
+    pen.fillText(stamp(n),pos-7,118);
+  }
+  bins.forEach(({peak,median},x) => {
+    pen.fillStyle = '#597d90';
+    pen.fillRect(left+x,y(peak),1,bottom-y(peak));
+    if (peak>limit) {
+      pen.fillStyle = '#ffad6e';
+      pen.fillRect(left+x,y(peak),1,y(limit)-y(peak));
+    }
+    pen.fillStyle = '#c5f575';
+    pen.fillRect(left+x,y(median),1,bottom-y(median));
+  });
+  pen.fillStyle = '#fff';
+  pen.fillRect(left+t/duration*width,0,1.5,bottom+3);
+}
+function nearest(event) {
+  const x = Math.floor(event.clientX-canvas.getBoundingClientRect().left-left);
+  return bins[Math.min(width-1,Math.max(0,x))].index;
+}
+canvas.onpointermove = event => {hover = nearest(event); update()};
+canvas.onpointerleave = () => {hover = null; update()};
+canvas.onclick = event => seek(seconds(nearest(event)));
+canvas.setAttribute('aria-valuemax',duration);
+canvas.onkeydown = event => {
+  if (event.key==='ArrowLeft' || event.key==='ArrowRight') {
+    event.preventDefault();
+    seek(Math.max(0,player.currentTime+(event.key==='ArrowLeft'?-1:1)*(event.shiftKey?5:1/60)));
+  }
+};
+player.ontimeupdate = player.onseeked = update;
+let callback;
+function refresh() {
+  update();
+  if (player.requestVideoFrameCallback && !player.paused && !player.ended)
+    callback = player.requestVideoFrameCallback(refresh);
+}
+player.onplay = () => {hover = null; refresh()};
+player.onpause = () => {
+  if (callback !== undefined) player.cancelVideoFrameCallback(callback);
+};
+player.onloadedmetadata = () => seek(chapters.find(([t])=>t>=159)?.[0] ?? 0);
+player.onerror = () => {$('#note').textContent='Keep the MP4 beside this file and use a browser that supports H.264.'};
+new ResizeObserver(resize).observe(canvas);
+resize();
+</script>
+</html>
