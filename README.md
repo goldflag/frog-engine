@@ -101,7 +101,7 @@ Interactive sessions fetch visible satellite, elevation and [vector pages](tools
 | + / − | Zoom the map, or change the field of view in flight |
 | [ / ], T | Move the sun by 15 minutes, toggle the day cycle |
 | C / L | Toggle clouds, cycle through mesh levels, bare relief, tile levels and normal imagery |
-| H / I / Tab | Toggle help, performance readouts or the whole interface |
+| H / I / Tab | Toggle help, performance and loaded tile levels, or the whole interface |
 | F12 | Save a PNG in `~/Pictures/Frog Engine` in the Mac app or `captures/` in other builds |
 | F5 / Esc | Reload compiled shaders, dismiss a panel or stop a trip. Esc exits from an unobstructed view |
 

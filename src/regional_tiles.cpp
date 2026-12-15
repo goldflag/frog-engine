@@ -139,11 +139,16 @@ std::vector<TileKey> selectRegional(const Camera& cam, int width, int height, do
         if (dem && source == SurveySource::NewYork)
             first = 15; // Retain the Central Park survey as the parent.
         int last = std::min(dem ? reliefMax : aerialMax, int(std::ceil(target + .32)) - int(dem));
+        // The centre ray travels farther than the vertical clearance on
+        // oblique approaches. Match its footprint before filling the edges.
+        double centreZoom = target + std::log2(std::max(.18, down)) - int(dem);
+        int preferred = std::min(last, int(std::ceil(centreZoom)));
         for (int z = first; z <= last; ++z) {
             double span = scale / (1 << z);
             auto [x, y] = mercator(g, z);
             double altitude = clearance / span;
-            double lead = std::min(aim / span, 3.);
+            double focus = std::min(aim / span, 6.);
+            double lead = std::min(focus, 3.);
             int cx = int(x + lead * dx), cy = int(y + lead * dy);
             // 7x7 remains collision-free in the 8x8 page table.
             for (int j = cy - 3; j <= cy + 3; ++j)
@@ -157,9 +162,18 @@ std::vector<TileKey> selectRegional(const Camera& cam, int width, int height, do
                     if (!near && (depth < -.7 || side > std::max(0., depth) * hfov + .78 ||
                                   vertical > std::max(0., depth) * vfov + .78))
                         continue;
-                    double distance = std::hypot(side, forward - lead);
-                    double score = eye ? -2. : near ? std::min(distance, 1.) : distance;
-                    list.push_back({{z, i, j, layer}, score + .09 * (z - first) + (dem ? 0. : .04)});
+                    // Give the footprint and its covering parent first
+                    // priority. Keep the eye column for collision queries.
+                    bool centre = int(x + focus * dx) == i && int(y + focus * dy) == j;
+                    double distance = std::hypot(side, forward - focus);
+                    double score = near ? std::min(distance, 1.) : distance;
+                    if (centre || (eye && dem))
+                        score = -3. + .35 * std::abs(z - preferred) + (centre ? 0. : .16);
+                    else if (eye)
+                        score = -.4;
+                    else
+                        score += .09 * std::abs(z - preferred);
+                    list.push_back({{z, i, j, layer}, score + (dem ? .04 : 0.)});
                 }
         }
     }

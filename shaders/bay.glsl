@@ -93,8 +93,9 @@ void landsEndCover(inout vec3 albedo, inout vec3 normal, vec2 p, float h, vec2 i
 
 
 vec3 bayRadiance(vec2 p, float h, vec3 ray, float dist, float footprint, vec2 dx, vec2 dy, float beam,
-                 out vec3 waterInfo, out float bayGloss) {
+                 out vec3 waterInfo, out float bayGloss, out float bayZoom) {
     bayGloss = 0.;
+    bayZoom = 16.;
     vec2 uv = p / baySpan + .5;
     float lod = max(0., log2(max(.1, footprint) / 6.));
     float spacing = 6. * exp2(lod);
@@ -158,12 +159,13 @@ vec3 bayRadiance(vec2 p, float h, vec3 ray, float dist, float footprint, vec2 dx
     if (urban < 1.) {
         bool detailed;
         photo = localImage(photo,p,dx,dy,footprint,detailed);
-        photo = regionalPhoto(angle,dist,footprint,photo,detailed ? 18 : 16);
+        photo = regionalPhoto(angle,dist,footprint,photo,detailed ? 18 : 16,bayZoom);
     }
     if (urban > 0.) {
         vec3 detail =
             textureGrad(sampler2D(downTown, bayAniso), core / 4096. + .5, dx / 4096., dy / 4096.).rgb;
         photo = mix(photo, detail, urban);
+        bayZoom = mix(bayZoom, 16., urban);
     }
     vec2 data = textureLod(sampler2D(streets, bayLinear), uv, lod + .85*smoothstep(.62,1.8,footprint)).rg;
     float distEdge = data.r * 25.5 - 12.8;

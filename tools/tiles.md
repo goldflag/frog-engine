@@ -4,7 +4,7 @@ The globe has a resident base map. Global tiles add colour and relief together. 
 
 ## Scheduling and limits
 
-[TileSet](../src/tiles.cpp) updates the view every 100 ms in flight and immediately on a jump. It requests at most 112 global colour and elevation pairs. First come the tiles under the camera, coarse to fine so a new destination gets usable coverage early. Other requests fill the view cone and nearby ground. Inside the Alps and Bay charts, fully covered cells skip global requests but can receive regional surveys. Each level uses a sliding 7 × 7 window inside an 8 × 8 page table. The 640 entries for ten levels take 10 KiB per frame.
+[TileSet](../src/tiles.cpp) updates the view every 100 ms in flight and immediately on a jump. Where surveys are available, the viewer starts with the projected centre of the view and the ground under the camera. It interleaves those requests with up to 112 global colour and elevation pairs, ordered coarse to fine beneath the camera. Other requests fill the view cone and nearby ground. Inside the Alps and Bay charts, fully covered cells skip global requests but can receive regional surveys. Each level uses a sliding 7 × 7 window inside an 8 × 8 page table. The 640 entries for ten levels take 10 KiB per frame.
 
 The CPU and GPU each keep at most 160 decoded global pairs (60 MiB), 72 photos (18 MiB) and 56 elevation pages (28 MiB). Up to three tiles upload in a frame. Pages fade in over 0.4 seconds and blend toward the next available parent along missing edges. The same page weights apply to camera height queries, vertex displacement and patch culling. The viewer can still load an older cache ending at zoom 13 and fill the two finer levels as they become available.
 
@@ -16,6 +16,8 @@ The CPU and GPU each keep at most 160 decoded global pairs (60 MiB), 72 photos (
 - `hits` counts successful disk or packaged reads, `downloads` counts successfully decoded network tiles, `bytes` measures compressed HTTP bodies, and `failures` counts corrupt local records or unsuccessful network tiles. A normal offline miss does not count as a failure.
 
 ## Regional surveys
+
+Press **I** to see the finest aerial and elevation zooms loaded for the current view. A dash means that no matching tile has loaded for that layer. A single tile can set the maximum while its neighbours are still loading. Press **L** three times from normal rendering to see how imagery levels blend across the ground. Press it once more to return to normal.
 
 When streaming is on, fly near the ground or zoom in to see finer surveys. The viewer requests the visible area from each provider over HTTPS. It uses the same disk cache, offline switch and network limits as the global layer. No regional download is needed to start. Use `--offline` to reuse cached surveys and `--no-stream` for the resident charts only.
 

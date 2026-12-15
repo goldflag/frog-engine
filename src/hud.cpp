@@ -151,9 +151,15 @@ void streaming(Painter& p, const HudStats& s, float x, float y, bool compact) {
         return;
     }
     const char* mode = s.online ? "ONLINE" : "OFFLINE";
-    const auto status = s.wanted ? format("%s    %d/%d TILES    Z%d", mode, s.matched, s.wanted, s.zoom)
+    const auto status = s.wanted ? format("%s    %d/%d TILES", mode, s.matched, s.wanted)
                                  : format("%s    BASE MAP", mode);
-    p.right(x, y, status, 11.5f, mist, .48f);
+    p.right(x, y, status + (s.zoom && !s.surveysWanted ? format("    Z%d", s.zoom) : ""), 11.5f, mist, .48f);
+    if (s.surveysWanted) {
+        auto level = [](int z) { return z ? format("Z%d", z) : "--"; };
+        y += 18;
+        p.right(x, y, "LOADED    AERIAL " + level(s.photoZoom) + "    ELEVATION " + level(s.elevationZoom),
+                11.5f, white, .36f);
+    }
     if (s.clouds && !s.weather.empty()) {
         auto name = std::string(s.weather);
         for (auto& c : name)
@@ -431,7 +437,8 @@ void View::footer() {
     }
     p.halo = false;
     if (ui.stats && ui.panel == Panel::None) {
-        Rect b{margin, top(), 372, s.debug == 3 ? 147.f : s.wanted ? 111.f : 62.f};
+        float rows = s.debug == 3 ? 147.f : s.wanted ? 111.f : 62.f;
+        Rect b{margin, top(), 372, rows + (s.surveysWanted ? 18.f : 0.f)};
         p.card(b);
         ui.add({Action::PanelBody, b});
         performance(p, s, b.right() - 17, b.y + 13, false);

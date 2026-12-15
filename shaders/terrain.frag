@@ -211,7 +211,7 @@ vec3 outsideAlps(vec2 angle, vec3 normal, vec3 ray, float footprint, float dista
             parent *= 1. - alpha;
         }
         // An aerial tile may arrive before either global layer.
-        vec4 overlay = regionalImage(angle,distanceM,footprint,14);
+        vec4 overlay = regionalImage(angle,distanceM,footprint,14,zoom);
         photo = overlay.rgb + (1.-overlay.a)*photo;
         relief = parent < .9999 ? relief / (1.-parent) : vec4(worldPosition.y,0.,0.,0.);
         parent *= 1.-overlay.a;
@@ -283,7 +283,8 @@ void main() {
         }
         if (local > 0.) {
             Maps data = sampleTerrain(mapDx, mapDy, footprint, fine);
-            data.photo = regionalPhoto(angle,rangeM,footprint,data.photo,fine>.5 ? 15 : 14);
+            float alpsZoom = 13. + 2. * fine;
+            data.photo = regionalPhoto(angle,rangeM,footprint,data.photo,fine>.5 ? 15 : 14,alpsZoom);
             vec4 ground = regionalRelief(angle,rangeM,footprint*.67,
                                          vec4(data.height,data.gradient,data.convexity),true);
             data.height = ground.x;
@@ -298,7 +299,7 @@ void main() {
                 alps +=
                     nightGlow(textureLod(earthPhoto, mapUV(angle), 0.).a, frame.sun.y, angle, rangeM, data.photo);
             surface = mix(surface, alps, local);
-            zoom = mix(zoom, 13. + 2. * fine, local);
+            zoom = mix(zoom, alpsZoom, local);
             source = mix(source, vec4(data.photo, lake), local);
         }
         // Both charts can cover a meadow. Retain the surveyed water
@@ -392,9 +393,9 @@ void main() {
     }
     if (city > 0.) {
         vec3 info;
-        float bayGloss;
+        float bayGloss, bayZoom;
         vec3 localBay = bayRadiance(bay, worldPosition.y, ray, rangeM, footprint, bayDx, bayDy, beam,
-                                    info, bayGloss);
+                                    info, bayGloss, bayZoom);
         if (frame.sun.y < .04 && rangeM > 2100. && info.x < 1.) {
             float distant = smoothstep(2100.,5600.,rangeM);
             vec2 uv = mapUV(angle);
@@ -403,7 +404,7 @@ void main() {
         }
         gloss = mix(gloss, bayGloss, city);
         surface = mix(surface, localBay, city);
-        zoom = mix(zoom, 16., city);
+        zoom = mix(zoom, bayZoom, city);
         water = mix(water, info.x, city);
         lit = mix(lit, info.y, city);
         coast = mix(coast, info.z, city);

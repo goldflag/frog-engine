@@ -132,13 +132,20 @@ int TileSet::find(TileKey key) const {
 }
 void TileSet::request() {
     missing.clear();
-    status.zoom = 0;
+    status.zoom = status.photoZoom = status.elevationZoom = 0;
+    status.surveysWanted = false;
     for (auto key : wanted) {
+        status.surveysWanted |= key.layer != TileLayer::Base;
         int i = find(key);
-        if (i < 0)
+        if (i < 0) {
             missing.push_back(key);
-        else
-            entries[i].touched = frame;
+            continue;
+        }
+        entries[i].touched = frame;
+        if (key.layer == TileLayer::Aerial)
+            status.photoZoom = std::max(status.photoZoom, key.z);
+        if (key.layer == TileLayer::Elevation)
+            status.elevationZoom = std::max(status.elevationZoom, key.z);
         status.zoom = std::max(status.zoom, key.z);
     }
     status.wanted = int(wanted.size());
@@ -153,12 +160,11 @@ void TileSet::tick(const Camera& cam, int width, int height, bool hasAlps, doubl
         auto next = selectTiles(cam, width, height, hasAlps, hasBay);
         auto high = selectRegional(cam, width, height, ground, hasBay);
         if (!high.empty()) {
-            // Resolve the global column before local refinements. Interleave
-            // neighbours so slow regional services cannot monopolise a trip.
+            // Start the centre surveys immediately. Each global page needs
+            // two network transfers, so keep those interleaved from the start.
             auto base = std::move(next);
             next.clear();
-            size_t i = std::min<size_t>(base.size(), maxZoom - minZoom + 1);
-            next.insert(next.end(), base.begin(), base.begin() + i);
+            size_t i = 0;
             for (size_t j = 0; j < high.size(); ++j) {
                 next.push_back(high[j]);
                 if (j % 2 && i < base.size())

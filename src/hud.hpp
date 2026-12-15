@@ -32,6 +32,8 @@ struct HudStats {
     double targetM{};
     bool globe{}, streaming{}, online{};
     int view{}, debug{}, resident{}, wanted{}, matched{}, zoom{}, queued{};
+    int photoZoom{}, elevationZoom{};
+    bool surveysWanted{};
     double localHour{}; // local solar time
     int uploads{};
     std::uint64_t failures{};

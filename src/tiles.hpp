@@ -39,6 +39,8 @@ void updatePageEdges(std::span<Page,64>, int zoom);
 struct TileStatus {
     TileIoStats io{};
     int resident{}, wanted{}, matched{}, zoom{}, uploads{};
+    int photoZoom{}, elevationZoom{}; // Finest resident surveys in the current request.
+    bool surveysWanted{};
     uint64_t evictions{}, loaded{};
     bool online{}, coastalSurvey{}, opticalDepth{};
     bool swiss{}, us{}, nyc{};

@@ -41,6 +41,17 @@ void coverage() {
                 std::find(keys.begin(), keys.end(), keyAt(swiss, 17, TileLayer::Elevation)) != keys.end() &&
                 std::none_of(high.begin(), high.end(), [](TileKey key) { return key.z >= 17; }),
             "ground-relative survey selection");
+    // The two network workers should start the central photo and DEM on
+    // arrival instead of walking the entire coarse pyramid first.
+    for (Geo p : {swiss, Geo{34.11806, -118.39760, 715}}) {
+        auto overhead = camera(p);
+        overhead.pitch = -90 * rad;
+        auto first = selectRegional(overhead, 1600, 900, p.alt - 70., false);
+        require(first.size() >= 2 && first[0].layer != first[1].layer, "start both surveys");
+        for (auto k : {first[0], first[1]})
+            require(k == keyAt(p, k.z, k.layer) && k.z >= (k.layer == TileLayer::Aerial ? 19 : 16),
+                    "prioritise fine centre tiles");
+    }
     cam.pitch = -.07;
     keys = selectRegional(cam, 1600, 900, 3500., false);
     std::set<int> slots;
@@ -108,6 +119,10 @@ void cacheLayers() {
             },
             "offline regional decode");
         const auto& table = tiles.surveys();
+        auto stats = tiles.stats();
+        require(stats.surveysWanted && stats.photoZoom == (image ? 16 : 0) &&
+                    stats.elevationZoom == (elevation ? 16 : 0),
+                "diagnostics report loaded surveys even when a higher zoom is requested");
         require(table.limits[0] == (image ? 16 : 0) && table.limits[1] == (elevation ? 16 : 0),
                 "independent layer limits");
         if (image)

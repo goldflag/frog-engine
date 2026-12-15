@@ -28,11 +28,12 @@ bool regionalPage(vec2 mt, int z, int level, float zoom, out vec3 uv, out float 
     return weight > .0001;
 }
 
-vec4 regionalImage(vec2 angle, float dist, float footprint, int first) {
+vec4 regionalImage(vec2 angle, float dist, float footprint, int first, inout float displayedZoom) {
     if (region.limits.x == 0u || dist > 28000.) return vec4(0.);
     vec2 mt = mercatorOffset(angle);
     float zoom = log2(156367.87 * frame.globe.x / max(.07,max(footprint*.78,dist/1750.)));
     vec3 color = vec3(0.);
+    float levels = 0.;
     float remaining = 1.;
     for (int z=min(int(region.limits.x),int(ceil(zoom))); z>=first && remaining>.0001; --z) {
         vec3 uv;
@@ -41,13 +42,22 @@ vec4 regionalImage(vec2 angle, float dist, float footprint, int first) {
         vec4 sampleData = textureLod(pagePhoto,uv,0.);
         weight *= sampleData.a;
         color += remaining * weight * sampleData.rgb;
+        levels += remaining * weight * float(z);
         remaining *= 1.-weight;
     }
+    // Use the exact same fades, edge weights and coverage holes for the
+    // tile-level overlay as for the aerial colour.
+    if (frame.world.w == 3.)
+        displayedZoom = levels + remaining * displayedZoom;
     return vec4(color, 1.-remaining);
 }
-vec3 regionalPhoto(vec2 angle, float dist, float footprint, vec3 base, int first) {
-    vec4 overlay = regionalImage(angle,dist,footprint,first);
+vec3 regionalPhoto(vec2 angle, float dist, float footprint, vec3 base, int first, inout float displayedZoom) {
+    vec4 overlay = regionalImage(angle,dist,footprint,first,displayedZoom);
     return overlay.rgb + (1.-overlay.a)*base;
+}
+vec3 regionalPhoto(vec2 angle, float dist, float footprint, vec3 base, int first) {
+    float unused = 0.;
+    return regionalPhoto(angle,dist,footprint,base,first,unused);
 }
 
 float surveyMetres(vec3 uv) {
