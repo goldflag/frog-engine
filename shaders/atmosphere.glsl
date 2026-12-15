@@ -36,7 +36,7 @@ vec3 viewRay() {
 // Average density along a finite ray over terrain. The two-point Gauss rule
 // includes the dip below the tangent over long distances. Both endpoints are
 // measured above their local ground datum.
-vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm, float reflectedSky) {
+vec3 clearPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm, float reflectedSky) {
     float dip = distanceKm * distanceKm * (1000.0 * frame.world.y / 12.0);
     float a = max(mix(frame.eye.y * 0.001, groundKm, 0.211325) - dip, 0.0);
     float b = max(mix(frame.eye.y * 0.001, groundKm, 0.788675) - dip, 0.0);
@@ -44,8 +44,11 @@ vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm,
     // Reflected cloud radiance already accounts for cloud transmission.
     // Do not darken it again with the ground's direct-light shadow.
     vec3 ground = surface * mix(weatherShadow(ray * (distanceKm * 1000.)), 1., reflectedSky);
-    vec3 air = airAt(ground, ray, column * .85, .5 * (a + b), frame.sun.y);
-    return weatherVolume(air, ray, distanceKm * 1000.);
+    return airAt(ground, ray, column * .85, .5 * (a + b), frame.sun.y);
+}
+vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm, float reflectedSky) {
+    vec3 clear = clearPerspective(surface,ray,distanceKm,groundKm,reflectedSky);
+    return weatherVolume(clear, ray, distanceKm * 1000.);
 }
 
 vec3 aerialPerspective(vec3 surface, vec3 ray, float distanceKm, float groundKm) {
@@ -125,7 +128,7 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
     if (frame.world.w == 2.)
         base = mix(mix(vec3(.14, .17, .092), vec3(.72), smoothstep(900., 4100., h)), vec3(.009, .045, .092),
                    water);
-    vec3 daylight = sunlightAt(.001 * h, noon);
+    vec3 daylight = sunlightAt(.001 * h, noon) * sunTransmission(ray * distanceM);
     vec3 ambient = skyAt(noon) * vec3(1.5, 1.29, 1.12);
     vec3 ground = base * (ambient + daylight * max(0., direct) * 1.07);
     if (water > 0.) {
@@ -137,54 +140,7 @@ vec3 worldSurface(vec3 normal, vec3 ray, float distanceM, bool usePages) {
     return ground + nightGlow(photo.a, noon, angularDelta(normal), distanceM, photo.rgb);
 }
 
-// Ground and orbital rays meet the same spherical ice shell. Resolve the
-// global cloud map's coarse edges into finer fields in Earth-fixed space.
-vec3 cloudDeck(vec3 surface, vec3 ray, vec3 normal, float distanceM) {
-    float enabled = cloudAmount() * smoothstep(10500., 44000., frame.eye.y);
-    if (enabled <= 0.)
-        return surface;
-    const float shell = 8800.;
-    float r = 1. / frame.world.y;
-    float b = -(r + frame.eye.y) * ray.y;
-    float c = (frame.eye.y - shell) * (2. * r + frame.eye.y + shell);
-    float cloudDistanceM = c / max(.001, b + sqrt(max(0., b * b - c)));
-    vec3 at = normalize(vec3(0., r + frame.eye.y, 0.) + ray * cloudDistanceM);
-    float facing = max(.08, -dot(ray, at));
-    float solar = dot(frame.sun.xyz, at);
-    float footprint = cloudDistanceM * 2. * frame.upTan.w / (frame.viewport.y * facing);
-    float mip = max(0., log2(max(.01, footprint / 9772.)));
-    float raw = textureLod(earthClouds, globalUV(at), mip).r;
-    float shadow =
-        textureLod(earthClouds, globalUV(normal + frame.sun.xyz * .002 / max(.24, solar)), mip + .1).r;
-    // Match the viewer's explicit cover adjustment on the orbital shell
-    // and its shadow. Regional weather by itself preserves the global map.
-    float bias = frame.metering.w;
-    // Fill the gaps while preserving density variation in the original
-    // cloud bands, even at full coverage.
-    vec2 mask = max(vec2(raw, shadow) + min(0., bias), 0.);
-    mask = mix(mask, vec2(1.), .60 * max(0., bias));
-    raw = mask.x;
-    shadow = mask.y;
-    vec3 source = surface * (1. - .45 * enabled * smoothstep(.16, .85, shadow));
-    if (raw < .025 || cloudDistanceM >= distanceM)
-        return source;
-    float relief = 0.;
-    if (footprint < 4200.) {
-        vec3 position = cloudField().eastUpSouth * at * (r + shell);
-        float billow = cellular(position / 49152.) - .525;
-        float puff = cellular(position.zxy / 12288.) - .525;
-        float wisp = cellular(position.yzx / 3072.) - .525;
-        relief = .71 * billow * (1. - smoothstep(900., 4200., footprint)) +
-                 .46 * puff * (1. - smoothstep(240., 1300., footprint)) +
-                 .30 * wisp * (1. - smoothstep(60., 420., footprint));
-    }
-    float cloud = raw + relief * smoothstep(.025, .39, raw);
-    float cover = smoothstep(.06, .83, cloud) * smoothstep(0., 240., distanceM - cloudDistanceM);
-    vec3 white = vec3(.94, .96, 1.);
-    vec3 direct = sunlightAt(8.8, solar) * max(0., solar) * (.84 + .32 * cloud + .23 * relief);
-    vec3 clouds = white * (skyAt(solar) + direct);
-    return mix(source, clouds, enabled * cover);
-}
+#include "orbital.glsl"
 
 vec3 space(vec3 ray) {
     float radius = .004653 * frame.celestial.x;
@@ -219,8 +175,8 @@ vec3 background(vec3 ray) {
         return space(ray);
     float start = max(0., -b - sqrt(atmoDisc));
     float end = land ? c / (sqrt(max(earthDisc, 0.)) - b) : max(0., sqrt(atmoDisc) - b);
-    vec3 normal, trans, scatter;
-    if (!land && frame.eye.y < 28000.) {
+    vec3 normal = vec3(0.), trans, scatter;
+    if (!land && frame.eye.y < skyCeilingMetres) {
         // Remap to place more samples along the rapidly varying limb.
         // Keep the actual sun and star positions at full screen resolution.
         float horizon = skyHorizon(height);
@@ -236,13 +192,14 @@ vec3 background(vec3 ray) {
     vec3 source;
     if (land) {
         source = worldSurface(normal, ray, end * 1000., true);
-        source = cloudDeck(source, ray, normal, end * 1000.);
     } else {
         source = space(ray);
     }
     // Bound the direct beam after the spectral filter. Unresolved drops
     // and clouds then see a finite sensor highlight, as does the HDR path.
+    vec4 banks = orbitalClouds(source,ray,normal,end*1000.,land);
     vec3 integrated = min(source * trans, vec3(64.)) + scatter;
+    integrated = integrated * (1.-banks.a) + banks.rgb;
     return weatherVolume(cirrus(ray, frame.eye.y, integrated), ray, end * 1000.);
 }
 

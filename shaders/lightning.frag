@@ -1,8 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "color.glsl"
-#include "repeat.glsl"
-layout(binding=45) uniform texture2DArray cloudImage;
+#include "cloud_field.glsl"
+#include "cloud_screen.glsl"
 layout(location=0) flat in vec4 endpoints;
 layout(location=1) flat in vec4 power;
 layout(location=0) out vec4 color;
@@ -20,13 +20,10 @@ void main() {
     float core=exp(-dist*dist/(width*width));
     float envelope=exp(-dist/(1.89*footprint))*min(1.,length(delta)*.33/footprint);
     vec2 uv=(gl_FragCoord.xy-frame.sampleInfo.xy)/frame.viewport.xy;
-    vec2 edge=.5/vec2(textureSize(sampler2DArray(cloudImage,repeatLinear),0).xy);
-    uv=clamp(uv,edge,1.-edge);
-    float cover=textureLod(sampler2DArray(cloudImage,repeatLinear),vec3(uv,0.),0.).a;
-    float cloud=0.;
-    if (cover>.01) {
-        vec3 depth=textureLod(sampler2DArray(cloudImage,repeatLinear),vec3(uv,1.),0.).xyz*(1000./cover);
-        cloud=cover*smoothstep(depth.x,max(depth.y,depth.x+65.),rangeM);
+    float cloud = 0.;
+    if (weatherVisibility() > 0. && frame.weather.x > 0.) {
+        vec3 depths;
+        cloud = visibleCloud(rangeM,depths).a * weatherVisibility();
     }
     float elevation = frame.forwardTime.y + (uv.x*2.-1.)*frame.rightTan.y*frame.rightTan.w -
                       (uv.y*2.-1.)*frame.upTan.y*frame.upTan.w;

@@ -6,7 +6,13 @@
 #include "reflections.glsl"
 layout(set = 0, binding = 5) uniform sampler2D indirectLight;
 layout(set = 0, binding = 3) uniform sampler2D history;
+layout(set = 0, binding = 9) uniform sampler2DArray resolvedClouds;
 layout(location = 0) out vec4 outHistory;
+
+#include "history_filter.glsl"
+vec4 historyTap(vec2 uv) {
+    return textureLod(history,uv,0.);
+}
 
 // Weight nearby cells by their image distance and distance to the
 // current receiver plane. A foreground branch must not shade the road.
@@ -123,6 +129,28 @@ void main() {
         vec3 p = viewPoint(uv, z);
         vec4 rel = vec4(p.z * frame.forwardTime.xyz + p.x * frame.rightTan.xyz - p.y * frame.upTan.xyz,
                         z < 1.e7 ? 1. : 0.);
+        // Depth still belongs to the terrain or the background when a
+        // moving bank hides it. Follow the parcel for opaque cloud. At a
+        // thin silhouette neither motion describes the whole pixel.
+        float coverage = 0.;
+        // A large translation can invalidate the interleaved estimate
+        // while retaining the displacement for this final reprojection.
+        // Disabled cloud passes always clear all four components.
+        bool hasCloudMotion = any(notEqual(frame.cloudHistory,vec4(0.)));
+        float veil = 1. - surfaceWeight(sampleColor.a);
+        if (hasCloudMotion && veil > .0) {
+            vec4 range = textureLod(resolvedClouds,vec3(uv,1.),0.);
+            float lengthM = max(1.,length(rel.xyz));
+            float distanceM = 1000.*range.y / max(.0001,range.a);
+            if (distanceM < lengthM && range.a > .01) {
+                coverage = min(veil,range.a);
+                if (coverage > .56) {
+                    float scale = max(.1,distanceM) / lengthM;
+                    rel = vec4(rel.xyz*scale + frame.cloudHistory.xyz,0.);
+                    result.a = log2(z*scale);
+                }
+            }
+        }
         vec3 old = vec3(dot(frame.lastX, rel), dot(frame.lastY, rel), dot(frame.lastZ, rel));
         vec2 from = .5 + .5 * old.xy / max(.001, old.z);
         if (old.z > 0. && max(abs(from.x - .5), abs(from.y - .5)) < .5) {
@@ -141,11 +169,28 @@ void main() {
             float moving = length((from - uv) * frame.viewport.xy);
             float stable = 1. - smoothstep(.015, .14, mismatch);
             float amount = mix(.72, .89, stable);
+            // Fine cirrus is evaluated directly in the sky. Its threads
+            // slide against the distant background with camera motion.
+            // Shed history once the ice moves by an appreciable pixel.
+            if (z > 1.e7 && hasCloudMotion && frame.eye.y < 9100.) {
+                vec3 ray = normalize(rel.xyz);
+                float lateral = length(cross(ray,frame.cloudHistory.xyz));
+                float span = max(1400.,10500.-frame.eye.y);
+                float drift = lateral*max(0.,ray.y)*frame.viewport.y/(2.*frame.upTan.w*span);
+                amount *= 1. - .88*(1.-coverage)*smoothstep(.12,1.34,drift);
+            }
+            amount *= 1. - 1.94*coverage*(1.-coverage)*smoothstep(.1,5.,moving);
+            amount *= 1. - .53*coverage*smoothstep(1.,10.,moving);
             amount *= 1. - .61 * smoothstep(1., 22., moving) * (1. - stable);
             amount *= 1. - .8 * smoothstep(45., 200., moving);
             // Occlusion can darken a shaded wall. It cannot darken the sky
             // exposed when the camera crosses the silhouette of a wall.
             float aoFloor = 1. - .17 * stable * surfaceWeight(sampleColor.a) * (1. - smoothstep(1300., 4200., z));
+            // Reconstruct colour in interleaved flight. Preserve the
+            // original depth test at disocclusions and the fresh rays
+            // from a rapid crossing of a nearby bank.
+            if (frame.cloudHistory.w > 0. && coverage > .12 && moving > .015)
+                prev.rgb = mix(prev.rgb,cubicHistory(from,frame.viewport.xy,.55).rgb,coverage);
             vec3 oldColor = clamp(prev.rgb, low * aoFloor - .002, high + .002);
             result.rgb = mix(center, oldColor, min(frame.sampleInfo.z, amount));
         }

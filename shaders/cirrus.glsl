@@ -2,30 +2,44 @@
 #define FROG_CIRRUS
 #include "cloud_field.glsl"
 
-// The large swath of supersaturated air and the fine ice trails advect
-// together. Distort the crosswind coordinate before stretching the small
-// scales. Curved tufts can then peel off a long trail without swimming
-// through it when the camera turns. Coordinates are Earth-fixed km.
+// Sample the humidity envelope before the streamwise shear. Different
+// parts of a front support a diffuse veil, ice falling in thin streaks,
+// or rows of little cellular heads. Use a tilted polar axis for the
+// cross-stream coordinate. There is no longitude seam or pole singularity.
 float iceTrails(vec3 p) {
-    vec4 belt = vapor(p / 139.);
-    vec4 curl = vapor(p.zxy / 48.);
-    float wet = .49 * belt.r + .29 * curl.a + .22 * belt.g;
-    float tuft = smoothstep(.39,.72,.65 * curl.a + .35 * belt.g);
-    p += vec3(curl.gb - .46, belt.a - .5) * vec3(1.8, 1.8, 3.4);
-    p.z += .79 * (curl.r - .5);
-    vec4 head = vapor(p / vec3(27.,27.,19.));
-    vec3 track = p + (.31 + .62 * tuft) * (head.arg - .50);
-    track.z += (.13 + .41 * tuft) * (head.r - .5);
-    vec4 veil = vapor(track / vec3(26.,26.,6.8));
-    vec4 thread = vapor((track + .16 * (veil.arg - .5)) / vec3(11.,11.,1.63));
-    vec4 silk = vapor(track / vec3(6.,6.,.58) + .059 * thread.arg);
-    float lace = .28 * veil.r + .22 * veil.g + .21 * thread.r + .14 * thread.g + .15 * silk.r;
-    float bank = smoothstep(.435,.72,.47 * wet + .36 * head.r + .17 * head.g);
-    float ribbons = smoothstep(.413,.77,lace);
-    float fall = smoothstep(.41,.71,.61 * veil.a + .39 * thread.r);
-    float filaments = .043 + .68 * ribbons + .19 * fall + .09 * silk.g;
-    float knot = smoothstep(.45,.72,.5 * head.r + .5 * veil.b);
-    return bank * (filaments * (.75 + .36 * tuft) + .42 * tuft * knot);
+    vec4 belt = vapor(p / 223.);
+    vec4 curl = vapor(p.zxy / 57.);
+    float wet = .54*belt.r + .22*belt.g + .24*curl.a;
+    float moist = smoothstep(.16,.87,frame.weather.x);
+    float band = smoothstep(.484,.745,wet + .043*moist);
+    if (band < .001)
+        return 0.;
+    float tuft = smoothstep(.33,.72,.56*curl.r + .44*belt.a);
+    p += (belt.arg-.5) * vec3(4.9,4.4,2.4);
+    p += (curl.rga-.5) * vec3(2.1,1.93,1.12);
+    p.z += .197*p.x - .148*p.y;
+    vec4 head = vapor(p / vec3(19.,19.,14.));
+    float source = .44 * head.r + .22 * head.g + .34 * curl.r;
+    float sheet = smoothstep(.35,.73,.37*head.a+.63*wet);
+    float bank = smoothstep(.36,.68,source + .066*moist);
+    // Fold back the trails downwind of the denser heads. Domain
+    // distortion decreases with scale so coherent threads remain.
+    vec3 track = p + (head.arg-.5)*vec3(.82,.82,.25+.28*tuft);
+    vec4 veil = vapor(track / vec3(17.,17.,6.0));
+    track += (veil.arg-.5) * vec3(.32,.19,.142);
+    vec4 thread = vapor(track / vec3(7.8,7.8,1.71));
+    vec4 silk = vapor(track / vec3(3.7,3.7,.71) + .252 * (thread.arg-.5));
+    float striae = .27*veil.r + .12*veil.g + .24*thread.r + .12*thread.g + .17*silk.r + .08*silk.g;
+    float streak = smoothstep(.389,.73,striae);
+    float plume = smoothstep(.30,.76,.47*veil.a+.26*head.a+.27*thread.a);
+    float ribbon = (.25+.88*streak)*plume + .32*streak;
+    // Small, rounded ripples occur in groups at the moister edge.
+    vec4 clump = vapor((track.yzx + .24*(thread.arg-.5)) / vec3(3.28,2.6,3.28));
+    vec4 grain = vapor(p.zxy*.94 + .193*(clump.gar-.5));
+    float tufts = smoothstep(.357,.702,.41*clump.r+.35*clump.g+.24*grain.r);
+    float cell = smoothstep(.428,.694,.53*head.g+.47*veil.r);
+    float knots = (.39+.61*tuft) * cell * (.09+1.47*tufts);
+    return band * (.057*sheet + (.79*ribbon + .19*sheet + .27*tufts) * bank + 1.28*knots);
 }
 
 // One optically thin ice shell. Both the resolved sky and the waterline
@@ -38,40 +52,71 @@ float iceVolume(float eyeHeight) {
     return smoothstep(6550., 9100., eyeHeight);
 }
 
+// Hexagonal ice prisms have a minimum deviation near 22 degrees.
+// The red edge is just inside the white halo. Only translucent regions
+// with enough well-formed crystals can retain that angular structure.
+vec3 iceHalo(vec3 ray, vec3 positionKm, float depth) {
+    vec3 source = apparentDirection(frame.eye.y*.001,beamDirection());
+    float mu = dot(ray,source);
+    if (mu < .858 || mu > .944 || depth <= .001 || depth >= .84)
+        return vec3(0.);
+    vec4 air = vapor(positionKm / 172. + vec3(.11,.28,.63));
+    float crystals = smoothstep(.506,.684,.68*air.r+.32*air.a);
+    vec3 angle = degrees(acos(mu)) - vec3(21.62,21.93,22.20);
+    vec3 profile = smoothstep(vec3(-.63),vec3(.76),angle)*exp(-.49*max(angle,vec3(0.)));
+    return .68 * crystals * profile * smoothstep(.858,.878,mu) * (1.-smoothstep(.21,.84,depth));
+}
+
 vec4 iceLayer(vec3 ray, float eyeHeight, bool volume, out float distanceM) {
     distanceM = 0.;
-    if (cloudAmount() <= 0.)
+    if (cloudAmount() <= 0. || clearAboveFog() >= 1.)
         return vec4(0.);
     float r = 1. / frame.world.y;
     vec2 chord = layerChordAt(eyeHeight,ray.y,122000.,iceHeights);
     if (chord.y <= chord.x)
         return vec4(0.);
     float span = chord.y - chord.x;
-    float crossing = volume ? smoothstep(1700., 6100., span) : 0.;
-    float lengthM = mix(span, min(23800., span), crossing);
+    float crossing = volume ? max(smoothstep(2300.,7800.,span),
+                                    1.-smoothstep(780.,1800.,abs(eyeHeight-10500.))) : 0.;
+    float lengthM = min(42000.,span);
     distanceM = chord.x + .5 * lengthM;
-    vec3 shell = vec3(0.,r + eyeHeight,0.) + ray * distanceM;
-    float elevation = dot(shell,frame.sun.xyz) / (r + 10500.);
-    shell.xz -= vec2(18., 3.) * frame.wind.w + cloudTravel();
-    vec3 p = cloudField().eastUpSouth * shell * .001;
-    float mass = iceTrails(p);
+    mat3 axes = cloudField().eastUpSouth;
+    vec2 offset = vec2(18., 3.) * frame.wind.w + cloudTravel();
+    vec3 origin = axes * vec3(-offset.x,r + eyeHeight,-offset.y) * .001;
+    vec3 path = axes * ray * .001;
+    float mass = 0.;
+    if (crossing < 1.)
+        mass = iceTrails(origin + path*distanceM);
     if (crossing > 0.) {
-        // Expand symmetrically over the visible slab. Limit the influence
-        // of distant filaments on a ray running along the layer.
-        vec3 stepKm = cloudField().eastUpSouth * ray * (.0002 * lengthM);
-        float inner = iceTrails(p-stepKm) + iceTrails(p+stepKm);
-        float outer = iceTrails(p-2.*stepKm) + iceTrails(p+2.*stepKm);
-        mass = mix(mass, .24 * mass + .21 * inner + .17 * outer, crossing);
+        // Sample a finite, sheared volume on long slant paths. Taper
+        // both edges in height and centre the parallax on the actual
+        // condensate, including when the eye is within the ice.
+        float integrated = 0., moment = 0.;
+        const int count = 9;
+        for (int i=0; i<count; ++i) {
+            float u = (float(i)+.5)/float(count);
+            float t = chord.x + lengthM*u*(.59+.41*u);
+            float h = eyeHeight + t*(ray.y + t*(.5*frame.world.y)*(1.-ray.y*ray.y));
+            float z = (h-iceHeights.x)/(iceHeights.y-iceHeights.x);
+            float edge = smoothstep(0.,.41,z)*(1.-smoothstep(.65,1.,z));
+            vec3 p = origin + path*t + axes[0]*((.5-z)*1.29);
+            float weight = iceTrails(p)*edge*(.59+.82*u);
+            integrated += weight;
+            moment += weight*t;
+        }
+        distanceM = mix(distanceM, moment/max(.0001,integrated),crossing);
+        mass = mix(mass,integrated*(1.61/float(count)),crossing);
     }
-    // During a crossing the slant path shrinks continuously on one
-    // side of the eye and grows on the other. Bound long tangent rays
-    // where a single sample cannot represent the whole ice layer.
-    float path = lengthM / (iceHeights.y - iceHeights.x);
-    float depth = .236 * mass * path * inversesqrt(1. + .18 * path * path);
+    vec3 normal = normalize(vec3(0.,r + eyeHeight,0.) + ray * distanceM);
+    float elevation = dot(normal,frame.sun.xyz);
+    float slant = lengthM / (iceHeights.y - iceHeights.x);
+    float depth = .463 * mass * slant * inversesqrt(1. + .066 * slant * slant);
     depth *= 1. - smoothstep(49000.,122000.,distanceM);
     float alignment = max(dot(ray,beamDirection()),.0);
-    float phase = .32 + .14 * alignment + .46 * pow(alignment,12.);
-    vec3 source = .51 * skyAt(elevation) + beamLightAt(10.5,dot(shell,beamDirection())/(r+10500.)) * phase;
+    float phase = .267 + .11 * alignment + .72 * pow(alignment,10.) + .91 * pow(alignment,63.);
+    vec3 beam = beamLightAt(10.5,dot(normal,beamDirection()));
+    vec3 halo = iceHalo(ray, origin + path*distanceM, depth);
+    vec3 source = .58*skyAt(elevation) + beam * ((phase + halo) * exp(-.36*depth));
     float medium = max(.0, eyeHeight * .0005 + 5.25);
     float halfSpan = .000289 * abs(eyeHeight - 10500.);
     vec2 column = (.0005 * distanceM) * (exp(-max(.0,medium-halfSpan) * invScale) +

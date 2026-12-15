@@ -280,22 +280,31 @@ void reproject(Frame& f, const Frame& prev, uint32_t number) {
         // A cloud in front of a mountain has a different parallax from the
         // terrain. Track the parcel at its own distance and undo advection.
         // A disabled pass also invalidates its image for the next draw.
-        auto active = [](const Frame& v) {
-            return v.stream.w > 0.f && v.eye.y < 28000.f && v.weather.x > 0.f;
-        };
-        if (active(f) && active(prev)) {
+        if (f.hasCloudDeck() && prev.hasCloudDeck()) {
             auto drift = [](const Frame& v) {
                 return Vec3{v.wind.x * double(v.wind.w) + v.advection.x, 0.,
                             v.wind.y * double(v.wind.w) + v.advection.y};
             };
             Vec3 displacement = current.local(f.camera - prev.camera) + drift(prev) - drift(f);
             double difference = 4. * std::abs(f.weather.x - prev.weather.x) +
+                                2. * std::abs(f.weather.w - prev.weather.w) +
                                 4. * std::abs(f.scud.x - prev.scud.x) +
                                 .004 * std::min(f.scud.x, prev.scud.x) * std::abs(f.scud.y - prev.scud.y) +
                                 .005 * std::abs(f.weather.y - prev.weather.y) +
                                 .001 * std::abs(f.weather.z - prev.weather.z) +
-                                .015 * std::abs(f.wind.w - prev.wind.w);
-            f.cloudHistory = pack(displacement, float(1. - smooth(.03, .84, difference)));
+                                .015 * std::abs(f.wind.w - prev.wind.w) +
+                                5. * std::abs(f.lightning.w - prev.lightning.w);
+            // An interleaved sample can be three frames old. If the near
+            // side of the bank moves several pixels in a single frame,
+            // trace the whole bank and still pass its motion to the lens.
+            float bottom = f.scud.x > .001f ? std::min(f.scud.y, f.weather.y) : f.weather.y;
+            float gap = std::max(bottom - f.eye.y, f.eye.y - f.weather.y - f.weather.z);
+            float range = std::max(750.f, gap + .16f * f.weather.z);
+            float pixel = 2.f * f.upTan.w * range / f.viewport.y;
+            float confidence = float(1. - smooth(.03, .84, difference));
+            if (length(displacement) > std::max(6.f, 5.f * pixel))
+                confidence = 0.f;
+            f.cloudHistory = pack(displacement, confidence);
         }
     }
 }

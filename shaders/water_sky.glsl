@@ -9,12 +9,17 @@ vec3 waterSky(vec3 reflected, vec3 normal, vec2 offset, float heightM, vec3 sky,
     float alt = max(0., heightM) * .001;
     vec2 column = exp(-alt * invScale) / (invScale * sqrt(vec2(mu * mu) + vec2(.0015, .00035)));
     vec3 clear;
-    if (frame.eye.y < 28000.) {
+    if (frame.eye.y < skyCeilingMetres) {
         clear = skyReflection(reflected,roughness,2.).rgb;
     } else {
         clear = airAt(vec3(0.), reflected, column, alt + 1.45, sunY) + sky * .095;
     }
     transmission = 1.;
+    float fog = marineDepth(offset,heightM);
+    if (fog > 0.) {
+        clear = reflectedFog(clear,reflected,fog);
+        transmission = exp(-fog/max(.084,beamDirection().y));
+    }
     float enabled = weatherVisibility();
     if (enabled <= 0. || frame.weather.x <= 0.)
         return clear;

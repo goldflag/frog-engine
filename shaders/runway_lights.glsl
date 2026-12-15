@@ -57,7 +57,7 @@ void runwayLight() {
         gain=.938*smoothstep(.69,.989,front);
     }
     float dusk=1.-smoothstep(-.12,.025,frame.sun.y);
-    float extinction=exp(-dist*(.000067+.0016*frame.weather.w));
+    float extinction=exp(-dist*(.000067+.0016*(frame.weather.w*frame.stream.w)));
     float pixel=2.*frame.upTan.w*clip.w/frame.viewport.y;
     // Limit integrated energy when many fixtures fall inside the
     // same pixel on a long final. Preserve a resolved lamp nearby.

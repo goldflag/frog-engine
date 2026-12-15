@@ -2,7 +2,7 @@
 
 namespace frog {
 namespace {
-constexpr unsigned postBindings = 9;
+constexpr unsigned postBindings = 10;
 }
 void Gpu::Impl::initTemporal() {
     std::array<VkDescriptorSetLayoutBinding, postBindings> entries{};
@@ -51,7 +51,8 @@ void Gpu::Impl::bindTemporal() {
             {linear, s.lens.view, sampled},
             {linear, s.halo.view, sampled},
             {nearest, slots[i ^ 1].meter.view, sampled},
-            {nearest, s.meter.view, sampled}};
+            {nearest, s.meter.view, sampled},
+            {linear, s.clouds.view, sampled}};
         static_assert(std::size(images) + 1 == postBindings);
         VkWriteDescriptorSet write[postBindings]{};
         for (unsigned k = 0; k < postBindings; k++) {

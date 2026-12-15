@@ -1,0 +1,128 @@
+#version 450
+#include "cloud_field.glsl"
+#include "cloud_projection.glsl"
+#include "aerial_grid.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba16f, binding = 44) uniform writeonly image2DArray cloudBuffer;
+
+// The mixed layer is shallow compared with the rolling bands of cold
+// air. Evaluate bulk humidity in the horizontal section and allow entrained
+// air to overturn the top in three dimensions. Heights are metres MSL.
+vec3 inversion(vec3 p, vec3 up, float h, float width, vec3 sunward) {
+    vec3 ground = p - up*(h/8192.);
+    vec4 roll;
+    vec2 profile = marineProfile(ground,roll);
+    float level = profile.x;
+    float billow = 0., slope = 0.;
+    // An undulation can fold over on itself. Restrict the higher
+    // frequencies to the interface between saturated and drier air.
+    float detail = 1. - smoothstep(96.,490.,width);
+    if (abs(level-h) < 92. && detail > 0.) {
+        vec3 crest = p.zxy*16. + .246*(roll.gra-.5);
+        vec4 swell = vapor(crest);
+        // Sample the sunward slope in the same rolling band.
+        vec4 ahead = vapor(crest + sunward.zxy);
+        slope = 70.*(ahead.r-swell.r) + 62.*(ahead.g-swell.g);
+        billow = 70.*(swell.r-.5) + 62.*(swell.g-.47);
+        if (width < 164.) {
+            vec4 wisp = vapor(p*59. + .226*(swell.arg-.5));
+            billow += (43.*(wisp.r-.5)+41.*(wisp.g-.47)) * (1.-smoothstep(47.,164.,width));
+        }
+        billow *= detail*(1.-smoothstep(37.,92.,abs(level-h)));
+    }
+    float depth = level - h + billow;
+    float blend = min(27.,.039*width);
+    float density = profile.y*smoothstep(-22.-blend,21.+blend,depth);
+    return vec3(density,max(0.,depth+.62*detail*slope),billow);
+}
+
+layout(rgba16f, binding=46) uniform readonly image2DArray cloudLight;
+
+#include "beam_load.glsl"
+
+float underCloud(vec3 local) {
+    vec4 column = skyColumn(local);
+    if (!hasScud())
+        return column.x;
+    return mix(column.x,column.y,smoothstep(frame.scud.y,frame.scud.y+frame.scud.z,local.y));
+}
+
+float fallingRain(CloudField field, vec2 point, float h) {
+    // Drops fall into slower wind below the source. The slant is
+    // relative to the advection already applied to the cloud field.
+    vec2 origin = point + frame.wind.xy*(.035*max(.0,frame.weather.y-h));
+    vec2 coord = (origin + beamPhase(lightMapSpan)) / lightMapSpan;
+    float radius = max(abs(coord.x),abs(coord.y));
+    if (radius >= .49)
+        return .89;
+    float rain = readBeam(vec3(vec2(.75,.25)+.5*coord,6.)).a;
+    vec3 local = field.eastUpSouth*vec3(origin.x,.18*h,origin.y);
+    vec4 streak = vapor((field.origin+local)*(1./2048.));
+    float curtain = .27 + 4.1*rain*mix(.43,1.57,smoothstep(.21,.81,streak.r));
+    return mix(curtain,.89,smoothstep(.32,.49,radius));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(cloudBuffer).xy / 2;
+    bool marine = marineLayer() > 0.;
+    if (any(greaterThanEqual(px,size)) || (!marine && airWeight() <= 0.))
+        return;
+    vec3 ray = cloudRay((vec2(px)+.5)/vec2(size) - airJitter()/frame.viewport.xy);
+    vec2 path = airPath(ray);
+    CloudField field = cloudField();
+    vec3 up = field.eastUpSouth[1];
+    vec3 axis = field.eastUpSouth * ray;
+    vec3 origin = field.origin + up*frame.eye.y;
+    float curve = (.5*frame.world.y)*(1.-ray.y*ray.y);
+    float rise = max(.145,beamDirection().y);
+    vec3 sun = field.eastUpSouth * beamDirection();
+    float travel = min(120.,32./rise);
+    float sigma = marineExtinction();
+    uint seed = 402977u * uint(px.x) + 4657u * uint(px.y);
+    seed = (seed ^ (seed >> 12)) * 0x7feb352du;
+    float jitter = fract(float(seed & 65535u)/65536. + frame.sampleInfo.w * .381966);
+    float light = 0., trans = 1., tau = 0.;
+    int steps = marine ? (frame.metering.z > 0. ? 8 : 4) : (frame.metering.z > 0. ? 4 : 2);
+    vec2 first = vec2(0.);
+    float left = path.x;
+    for (int k=0; k<airKnots; ++k) {
+        float right = path.x + 324.*(exp2(path.y*float(k+1)/float(airKnots))-1.);
+        float width = (right-left)/float(steps);
+        for (int j=0; j<steps && trans>.003 && width>0.; ++j) {
+            float t = left + (float(j)+.5+.71*(jitter-.5))*width;
+            jitter = fract(jitter+.618034);
+            float h = frame.eye.y + t*(ray.y+curve*t);
+            if (!marine) {
+                // Store the equivalent kilometres of humid air and
+                // the sunlit part of the same column. A ray can reach
+                // a dark surface through a gap full of lit droplets.
+                float rain = weatherRain();
+                float amount = 1.;
+                if (rain > 0.)
+                    amount = mix(1.,fallingRain(field,ray.xz*t,h),smoothstep(.0,.53,rain));
+                float mass = .001 * width * amount * exp(-.00078*max(0.,h) - .000028*t);
+                tau += mass;
+                if (frame.sun.y > .0)
+                    light += mass*underCloud(vec3(ray.x*t,frame.eye.y+ray.y*t,ray.z*t));
+                continue;
+            }
+            vec3 p = (origin + axis*t)*(1./8192.);
+            vec3 fog = inversion(p,up,h,width, sun*(travel/512.));
+            if (fog.x <= .0002)
+                continue;
+            tau += fog.x*sigma*width;
+            float filtered = exp(-tau);
+            float through = exp(-.0101*fog.y/rise);
+            light += (trans-filtered)*through*(1.+clamp(fog.z*.009,-.3,.3));
+            trans = filtered;
+        }
+        if ((k&1) == 0)
+            first = vec2(tau,light);
+        else {
+            ivec3 tile = airTile(k);
+            imageStore(cloudBuffer,ivec3(px+tile.xy*size,tile.z), vec4(first,tau,light));
+        }
+        left = right;
+    }
+}

@@ -71,7 +71,7 @@ enum RenderPass {
     Present,
     Cull,
     Compact,
-    SeaTransform, SeaSurface, SeedVapor, IntegrateClouds, ResolveClouds, CloudBeams, CloudLighting, SkyView, AtmosphereTable, ReliefLight, Uplift,
+    SeaTransform, SeaSurface, SeedVapor, IntegrateClouds, ResolveClouds, CloudBeams, CloudLighting, SkyView, AtmosphereTable, ReliefLight, Uplift, AerialVolume,
     PipelineCount
 };
 inline constexpr auto shaderStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |

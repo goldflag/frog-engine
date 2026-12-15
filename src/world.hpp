@@ -11,6 +11,8 @@
 namespace frog {
 constexpr double rad = 0.017453292519943295;
 constexpr double radius = 6371000;
+// Upper limit of the local atmosphere in metres. Matches skyCeiling in air_model.glsl.
+constexpr float skyCeilingMetres = 96000.f;
 constexpr double centerLat = 46.55, centerLon = 8;
 constexpr double bayLat = 37.793, bayLon = -122.433;
 constexpr double fujiLat = 35.361, fujiLon = 138.727;
@@ -190,6 +192,13 @@ struct Frame {
     // Mirrors beamDirection() in frame.glsl. Shadow bounds and shading
     // must follow the same source through sunset and moonrise.
     Float4 beamDirection() const { return celestial.z > 0.f ? moon : sun; }
+
+    bool hasCloudDeck() const {
+        // Only skip the deck at full saturation of clearAboveFog() in
+        // cloud_field.glsl. A partial inversion can still have a ceiling.
+        bool fogOnly = weather.w >= 1.2f && weather.y <= 1200.f && weather.z <= 900.f && weather.x <= .73f;
+        return stream.w > 0.f && eye.y < skyCeilingMetres && weather.x > 0.f && !fogOnly;
+    }
 };
 static_assert(offsetof(Frame, camera) == 720);
 void surfaceResolution(Frame&, bool waves, double seconds, double ground = 0.);

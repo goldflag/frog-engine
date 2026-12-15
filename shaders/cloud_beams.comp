@@ -1,11 +1,15 @@
 #version 450
 #include "cloud_scud.glsl"
+#include "beam_grid.glsl"
+#include "cloud_projection.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // Reserve the first channel for transmission through both layers.
 // The other three follow successive thirds of the main deck, so a hill
 // emerging through the low bank can receive sunlight again.
-vec4 sunlightColumn(vec2 offset) {
+vec4 sunlightColumn(vec2 offset, float filterWidth) {
+    if (clearAboveFog() >= 1. || frame.weather.z < 1.)
+        return vec4(1.);
     vec2 limits=cloudLimits();
     float base=limits.x;
     float layer=limits.y-limits.x;
@@ -16,19 +20,28 @@ vec4 sunlightColumn(vec2 offset) {
     float curvature = (1. - mu * mu) * frame.world.y;
     float datum = dot(offset, offset) * (.5 * frame.world.y);
     vec3 sun = vec3(beamDirection().x, mu, beamDirection().z);
-    vec4 result = vec4(1.);
-    float total = 0.;
-    for (int i = 11; i >= 0; --i) {
-        float h = (float(i) + .5) / 12.;
+    // Keep probe spacing continuous as the sun moves. On grazing
+    // paths a dozen evenly spaced probes could miss an entire tower.
+    float stride = clamp(420.*mu/layer,1./28.,1./12.);
+    vec3 thickness = vec3(0.);
+    float high = 1.;
+    for (int i=0; i<28; ++i) {
+        float low = max(0.,high-stride);
+        float h = .5*(high+low);
         float level = base + h * layer - datum;
         float path = 2. * level / (slope + sqrt(max(0., slope * slope + 2. * curvature * level)));
         vec3 delta = field.eastUpSouth * (start + path * sun);
         vec3 profile=cloudColumn(offset+path*sun.xz,base+h*layer);
-        float coverage=profile.x>0. ? cloudSample(field,delta,profile.x,0.,.042,profile.y).density : 0.;
-        total += (.010 * layer / (12. * mu)) * coverage;
-        if (i % 4 == 0)
-            result[1+i/4] = exp(-total);
+        float coverage=profile.x>0. ? cloudSample(field,delta,profile.x,vec3(0.),filterWidth,profile.y).density : 0.;
+        vec3 span = max(vec3(0.), high-max(vec3(low),vec3(0.,1./3.,2./3.)));
+        thickness += span*coverage;
+        if (low < .0001)
+            break;
+        high = low;
     }
+    vec3 tau = thickness*(.010*layer/mu);
+    vec4 result = vec4(1.,exp(-tau));
+    float total = tau.x;
     if (hasScud()) {
         for (int i = 0; i < 3; ++i) {
             float h = (float(i) + .5) / 3.;
@@ -42,12 +55,45 @@ vec4 sunlightColumn(vec2 offset) {
     return result;
 }
 
+// From above, a single far sun column can cover dozens of pixels on
+// the ocean. Trace the beam at the apparent ground position instead.
+// Keep a height estimate so steep terrain can reject the projection.
+vec4 groundBeam(vec2 uv) {
+    vec3 ray = cloudRay(uv);
+    float radius = 1./frame.world.y;
+    float height = frame.eye.y;
+    float b = -(radius+height)*ray.y;
+    float c = height*(2.*radius+height);
+    if (b <= 0. || b*b <= c)
+        return vec4(0.);
+    float t = c/(b+sqrt(b*b-c));
+    if (t >= cloudRange()+16000.)
+        return vec4(0.);
+    vec2 map = globalUV(groundNormal(ray.xz*t));
+    float ground = textureLod(earthDEM,map,0.).r*65535.;
+    t -= ground/max(.08,sqrt(b*b-c)/radius);
+    vec3 hit = vec3(.0,height,.0)+ray*t;
+    vec2 point = hit.xz-beamDirection().xz*(hit.y/max(.079,beamDirection().y));
+    float filterWidth = mix(.034,.093,smoothstep(12000.,102000.,t));
+    return vec4(sunlightColumn(point,filterWidth).xy,ground,1.);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     int side = imageSize(cloudLight).x;
     vec2 p = (vec2(px)+.5)/float(side);
     vec4 beam = vec4(1.);
     if (beamDirection().y > -.075)
-        beam = sunlightColumn((p-.5)*lightMapSpan);
+        beam = sunlightColumn((p-.5)*lightMapSpan-beamPhase(lightMapSpan),.035);
     imageStore(cloudLight,ivec3(px,0),beam);
+    if (groundBeamWeight() > 0. && beamDirection().y > -.075)
+        imageStore(cloudLight,ivec3(px,7),groundBeam(p-groundBeamShift()/float(side)));
+    if (px.y < side/2) {
+        bool outer = px.x >= side/2;
+        float span = outer ? outerBeamSpan : middleBeamSpan;
+        vec2 offset = (fract(2.*p)-.5) * span - beamPhase(span);
+        if (beamDirection().y > -.075)
+            beam = sunlightColumn(offset, outer ? .096 : .063);
+        imageStore(cloudLight,ivec3(px+ivec2(0,side/2),6),beam);
+    }
 }

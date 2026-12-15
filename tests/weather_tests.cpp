@@ -59,6 +59,16 @@ void checkCloudHistory() {
     reproject(same,first,2);
     require(std::abs(same.cloudHistory.x)+std::abs(same.cloudHistory.z) < 1e-4f,
             "paired cloud and camera motion");
+    auto passing = first;
+    passing.eye.y = 3850.f;
+    auto fast = passing;
+    fast.camera = passing.camera + tangent(geographic(passing.camera)).world({75.,0.,0.});
+    reproject(fast,passing,2);
+    require(fast.cloudHistory.w == 0.f && std::abs(fast.cloudHistory.x - 75.f) < .001f,
+            "refresh a fast crossing but retain the cloud motion vector");
+    fast.eye.y = passing.eye.y = 52000.f;
+    reproject(fast,passing,2);
+    require(fast.cloudHistory.w > .99f, "reuse distant clouds at the same speed");
     auto disabled = first;
     disabled.stream.w = 0.f;
     reproject(second,disabled,3);
@@ -66,6 +76,35 @@ void checkCloudHistory() {
     applyWeather(second, Weather::Storm,12.0625);
     reproject(second,first,4);
     require(second.cloudHistory.w == 0.f, "different cloud base invalidates history");
+    auto storm = second;
+    storm.lightning.w = .91f;
+    reproject(storm,second,5);
+    require(storm.cloudHistory.w == 0.f, "flash lights current clouds immediately");
+    reproject(second,storm,6);
+    require(second.cloudHistory.w == 0.f, "no residual glow when lightning is disabled");
+    auto fog = first;
+    fog.weather.w += .65f;
+    reproject(fog,first,7);
+    require(fog.cloudHistory.w == 0.f, "visibility jump invalidates cloud lighting");
+    applyWeather(fog, Weather::Fog, 12.);
+    require(!fog.hasCloudDeck(), "marine inversion replaces the upper deck");
+    auto mixed = fog;
+    mixed.weather.x += .05f;
+    require(mixed.hasCloudDeck(), "a partial inversion retains the upper deck");
+    reproject(mixed,fog,7);
+    require(mixed.cloudHistory.w == 0.f, "no cloud reconstruction from fog scratch layers");
+    auto rising = first;
+    rising.eye.y = 32000.f;
+    auto higher = rising;
+    higher.eye.y += 32.f;
+    reproject(higher,rising,8);
+    require(higher.cloudHistory.w > .99f, "clouds persist on climb through the stratosphere");
+    auto orbit = higher;
+    orbit.eye.y = skyCeilingMetres;
+    reproject(orbit,higher,9);
+    require(orbit.cloudHistory.w == 0.f, "skip local march above atmosphere");
+    reproject(higher,orbit,10);
+    require(higher.cloudHistory.w == 0.f, "do not read stale cloud history on reentry");
     reproject(first,second,0);
     require(first.cloudHistory.w == 0.f, "independent still resets sky");
 }

@@ -1,24 +1,8 @@
 #ifndef FROG_LOW_CLOUD_LIGHT
 #define FROG_LOW_CLOUD_LIGHT
 
-// The Y channel contains the upper bank's transmission at its base, at
-// the same projected point used by the surface underneath this fragment.
-float incidentSun(vec3 p) {
-    vec2 uv = .5 + (p.xz - beamDirection().xz * (p.y/max(.079,beamDirection().y))) / lightMapSpan;
-    float radius = max(abs(uv.x-.5),abs(uv.y-.5));
-    float average = 1. - smoothstep(.08,.94,frame.weather.x);
-    if (radius > .49)
-        return average;
-    vec2 samplePos = uv * float(imageSize(cloudLight).x) - .5;
-    ivec3 corner = ivec3(ivec2(samplePos),0);
-    vec2 f = fract(samplePos);
-    float a = imageLoad(cloudLight, corner).y;
-    float b = imageLoad(cloudLight, corner+ivec3(1,0,0)).y;
-    float c = imageLoad(cloudLight, corner+ivec3(0,1,0)).y;
-    float d = imageLoad(cloudLight, corner+ivec3(1,1,0)).y;
-    float beam = mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
-    return mix(beam,average,smoothstep(.36,.49,radius));
-}
+#include "beam_load.glsl"
+
 void integrateLow(ivec2 px, vec3 ray, float eyeHeight, bool fast, out vec4 radiance, out vec4 distances) {
     radiance = distances = vec4(0.);
     float base = frame.scud.y, layer = frame.scud.z;
@@ -36,20 +20,17 @@ void integrateLow(ivec2 px, vec3 ray, float eyeHeight, bool fast, out vec4 radia
     vec3 direct = beamLight((base + .48*layer)*.001);
     vec3 sky = skyAt(frame.sun.y);
     vec3 ambient = mix(sky*vec3(1.45,1.2,.96),vec3(dot(sky,vec3(.31,.58,.11))),.59*deck);
-    ambient += .18*twilightAirAt(ray, frame.sun.y, eyeHeight);
-    if (frame.sun.y < .01)
-        ambient += vec3(.056,.037,.032) * urbanEmission(ray,4500.,.53) *
-                   (1.-smoothstep(-.145,.01,frame.sun.y));
+    ambient += .23*cloudTwilight(ray,base + .5*layer);
     float stratus = deck * (1.-wet) * (1.-smoothstep(2400.,4600.,frame.weather.z));
     stratus *= smoothstep(-.04,.22,beamDirection().y);
     vec3 fill = (.29*ambient + .011*direct)*stratus;
     fill *= vec3(.81,1.,1.23);
     vec3 accum=vec3(0.);
+    float underlight=0.;
     float trans=1., mean=0., front=0., back=0.;
     float nearest=max(0.,max(base-eyeHeight,eyeHeight-base-layer));
     WeatherMarch march=startMarch(chord,nearest,fast ? 82. : 29.,fast ? .143 : .052);
-    float jitter=fast ? .5 : fract(52.982*fract(dot(vec2(px),vec2(.00583715,.06711056))) +
-                                          frame.sampleInfo.w*.618034);
+    float jitter = fast ? .5 : cloudStep(px,0xb5297a4du);
     float curve = (1.-ray.y*ray.y)*(.5*frame.world.y);
     for(int i=0; i<(fast ? 34 : 89); ++i) {
         vec2 interval=nextInterval(march,chord);
@@ -61,7 +42,7 @@ void integrateLow(ivec2 px, vec3 ray, float eyeHeight, bool fast, out vec4 radia
         float rho=scudDensity(field,delta,h,detail);
         if (rho > .001) {
             float alpha=1.-exp(-rho * min(360.,width) * (.013*frame.scud.w));
-            float beam=beamDirection().y > -.07 ? incidentSun(ray*t+vec3(0.,eyeHeight,0.)) : 0.;
+            float beam=beamDirection().y > -.07 ? skyColumn(ray*t+vec3(0.,eyeHeight,0.)).y : 0.;
             float up = smoothstep(.09,.78,h);
             float thickness = rho*.79;
             if (beam > .015 && !fast) {
@@ -75,7 +56,9 @@ void integrateLow(ivec2 px, vec3 ray, float eyeHeight, bool fast, out vec4 radia
             vec3 multiple = ambient * light + direct * (.056+.07*up)*(1.-.87*deck);
             vec3 first = direct * beam * lobe * exp(-thickness*frame.scud.w);
             float weight=alpha*trans;
-            accum += (multiple+first+fill*(1.-.41*rho))*weight;
+            vec3 flash=lightningSource(ray*t+vec3(0.,eyeHeight,0.),rho);
+            accum += (multiple+first+fill*(1.-.41*rho)+flash)*weight;
+            underlight += weight * (.51+.69*(1.-rho)) * (1.-.42*up);
             mean += t*weight;
             if (trans > .98) front=interval.x;
             if (trans > .12) back=interval.y;
@@ -88,7 +71,9 @@ void integrateLow(ivec2 px, vec3 ray, float eyeHeight, bool fast, out vec4 radia
     mean/=1.-trans;
     float mid=max(.0,.001*eyeHeight+.0005*mean*(ray.y+.5*curve*mean));
     vec2 column=.001*mean*exp(-mid*invScale);
-    vec3 aerial=airAt(accum/(1.-trans),ray,column,mid,frame.sun.y);
+    vec3 glow=cloudGlow(ray,mean,eyeHeight+mean*(ray.y+curve*mean),base);
+    vec3 color=(accum+glow*underlight)/(1.-trans);
+    vec3 aerial=airAt(color,ray,column,mid,frame.sun.y);
     float opacity=(1.-trans)*(1.-smoothstep(21200.,46000.,mean));
     radiance=vec4(aerial*opacity,opacity);
     distances=vec4(min(front,mean),mean,max(back,mean),0.)*(.001*opacity);

@@ -65,7 +65,7 @@ void main() {
         // Broad, low-energy wing of the solar glare. Unlike the screen
         // filters the falloff here is angular and respects optical zoom.
         float low = 1.-smoothstep(.021,.28,frame.sun.y);
-        vec3 tint = mix(vec3(1.,.934,.787),vec3(1.,.534,.108),low);
+        vec3 tint = mix(vec3(1.,.934,.787),vec3(1.,.463,.081),low);
         float wing = 1./(1.+410.*d*d);
         c += tint * meter.w * (1.44*wing*wing + .165*wing);
     }

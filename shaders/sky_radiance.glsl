@@ -30,7 +30,9 @@ vec3 skyRadiance(vec3 ray, float r, float height, float start, float end, out ve
     // More samples around the tangent where density rises sharply. Integrate
     // attenuated source from front to back so Earth's shadow climbs the sky
     // and sunlight still reaches the high stratosphere after local sunset.
-    const int steps = 14;
+    // The narrow tangent at sunset needs extra samples across the
+    // moving solar terminator. The eye and waterline tables are small.
+    int steps = height < skyCeiling ? 24 : 14;
     float side = (start + end - 2. * closest) / max(end - start, .001);
     for (int i = 0; i < steps; ++i) {
         float u = (float(i) + .5) / float(steps);

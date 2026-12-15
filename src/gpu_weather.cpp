@@ -75,11 +75,13 @@ void Gpu::Impl::generateAtmosphere(VkCommandBuffer cmd) {
 void Gpu::Impl::weatherTargets(Slot& s) {
     const uint32_t width = (extentPx.width + 1) / 2, height = (extentPx.height + 1) / 2;
     // Resolved colour/distances in layers 0 and 1, the current march in
-    // layers 2 and 3. The filter reads and writes disjoint layers.
+    // layers 2 and 3. After the resolve, the last two layers are scratch
+    // space for cumulative extinction and lighting under the main deck.
     s.clouds = image(width,height,historyFormat,VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,1,4);
     // Sun columns, reflected clouds, waterline sky, eye-height sky,
-    // two terrain shadow cascades and the orographic weather map.
-    s.weatherLight = image(weatherSide,weatherSide,historyFormat,VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,1,7);
+    // two terrain shadow cascades, uplift, irradiance, far sun columns
+    // and the view of the ground from altitude.
+    s.weatherLight = image(weatherSide,weatherSide,historyFormat,VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,1,8);
     VkDescriptorImageInfo info[]={
         {VK_NULL_HANDLE,s.clouds.view,VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE,s.clouds.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -128,8 +130,11 @@ void Gpu::Impl::atmosphere(Slot& s, const Frame& frame) {
     }
     if (!noiseReady)
         generateAtmosphere(cmd);
-    const bool localSky = frame.eye.y < 28000.f;
-    const bool clouds = localSky && frame.stream.w>0.f && frame.weather.x>0.f;
+    const bool localSky = frame.eye.y < skyCeilingMetres;
+    const bool clouds = frame.hasCloudDeck();
+    // A visibility report can also describe fog beneath a clear sky.
+    const bool fog = localSky && frame.stream.w>0.f && frame.weather.w>.45f &&
+                     frame.weather.y<2300.f && frame.weather.z<1450.f;
     if(!noiseReady || localSky)
         vkCmdBindDescriptorSets(cmd,bind,pipelineLayout,0,1,&s.bindings,0,nullptr);
     if(!noiseReady) {
@@ -140,7 +145,7 @@ void Gpu::Impl::atmosphere(Slot& s, const Frame& frame) {
         barrier(cmd,noise,VK_IMAGE_LAYOUT_GENERAL,read,compute,compute|fragment,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
         noiseReady=true;
     }
-    if (!clouds)
+    if (!clouds && !fog)
         barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_UNDEFINED,read,readers,readers,0,VK_ACCESS_SHADER_READ_BIT);
     if (!localSky) {
         barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_UNDEFINED,read,top,fragment,0,VK_ACCESS_SHADER_READ_BIT);
@@ -156,36 +161,47 @@ void Gpu::Impl::atmosphere(Slot& s, const Frame& frame) {
     }
     vkCmdBindPipeline(cmd,bind,pipelines[SkyView]);
     vkCmdDispatch(cmd,weatherSide/8,weatherSide/16,2);
-    if (!clouds) {
+    if (!clouds && !fog) {
         barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,read,compute,fragment,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
         return;
     }
     barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,readers,compute,0,VK_ACCESS_SHADER_WRITE_BIT);
     barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
-            VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(cmd,bind,pipelines[Uplift]);
-    static_assert(weatherSide % 32 == 0);
-    vkCmdDispatch(cmd,weatherSide/32,weatherSide/32,1);
-    barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
             VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
-    // The main view and the waterline hemisphere both sample the
-    // transmission of the upper cloud bank when shading lower fragments.
-    vkCmdBindPipeline(cmd,bind,pipelines[CloudBeams]);
-    static_assert(weatherSide%16==0);
-    vkCmdDispatch(cmd,weatherSide/8,weatherSide/8,1);
-    barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
-            VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(cmd,bind,pipelines[CloudLighting]);
-    vkCmdDispatch(cmd,weatherSide/8,weatherSide/16,1);
-    barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
-            VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
-    vkCmdBindPipeline(cmd,bind,pipelines[IntegrateClouds]);
-    const unsigned coverage = frame.cloudHistory.w > 0.f ? 32 : 16;
-    vkCmdDispatch(cmd,(extentPx.width+coverage-1)/coverage,(extentPx.height+coverage-1)/coverage,1);
-    barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
-            VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(cmd,bind,pipelines[ResolveClouds]);
-    vkCmdDispatch(cmd,(extentPx.width+15)/16,(extentPx.height+15)/16,1);
+    if (clouds) {
+        vkCmdBindPipeline(cmd,bind,pipelines[Uplift]);
+        static_assert(weatherSide % 32 == 0);
+        vkCmdDispatch(cmd,weatherSide/32,weatherSide/32,1);
+        barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
+                VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+        // The main view and the waterline hemisphere both sample the
+        // transmission of the upper cloud bank when shading lower fragments.
+        vkCmdBindPipeline(cmd,bind,pipelines[CloudBeams]);
+        static_assert(weatherSide%16==0);
+        vkCmdDispatch(cmd,weatherSide/8,weatherSide/8,1);
+        barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
+                VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdBindPipeline(cmd,bind,pipelines[CloudLighting]);
+        vkCmdDispatch(cmd,weatherSide/8,weatherSide/16,1);
+        barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
+                VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
+        vkCmdBindPipeline(cmd,bind,pipelines[IntegrateClouds]);
+        const unsigned coverage = frame.cloudHistory.w > 0.f ? 32 : 16;
+        vkCmdDispatch(cmd,(extentPx.width+coverage-1)/coverage,(extentPx.height+coverage-1)/coverage,1);
+        if (frame.cloudHistory.w > 0.f) {
+            barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
+                    VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+            vkCmdBindPipeline(cmd,bind,pipelines[ResolveClouds]);
+            vkCmdDispatch(cmd,(extentPx.width+15)/16,(extentPx.height+15)/16,1);
+        }
+    }
+    // The aerial volume reads the sun columns and precipitation
+    // field and reuses the scratch layers of the cloud buffer.
+    if (clouds)
+        barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,compute,compute,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cmd,bind,pipelines[AerialVolume]);
+    vkCmdDispatch(cmd,(extentPx.width+31)/32,(extentPx.height+31)/32,1);
     barrier(cmd,s.weatherLight,VK_IMAGE_LAYOUT_GENERAL,read,compute,fragment,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
     barrier(cmd,s.clouds,VK_IMAGE_LAYOUT_GENERAL,read,compute,readers,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
 }

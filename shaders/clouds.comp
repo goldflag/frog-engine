@@ -11,7 +11,7 @@ void main() {
     if (any(greaterThanEqual(px * cloudStride(), size)))
         return;
     ivec2 samplePx = min(px * cloudStride() + cloudOffset(), size-1);
-    vec3 ray = cloudRay((vec2(samplePx)+.5) / vec2(size));
+    vec3 ray = cloudRay((vec2(samplePx)+.5) / vec2(size) - cloudJitter()/frame.viewport.xy);
     vec4 color, distances;
     integrate(px, ray, frame.eye.y, false, color, distances);
     float crossing = iceVolume(frame.eye.y);
@@ -29,6 +29,8 @@ void main() {
             distances.xyz = vec3(.001 * distanceM * ice.a) + (1. - ice.a) * distances.xyz;
         }
     }
-    imageStore(cloudBuffer, ivec3(px,2), color);
-    imageStore(cloudBuffer, ivec3(px,3), distances);
+    // Complete frames need neither reconstruction nor a spatial blur.
+    int target = cloudStride() == 1 ? 0 : 2;
+    imageStore(cloudBuffer, ivec3(px,target), color);
+    imageStore(cloudBuffer, ivec3(px,target+1), vec4(distances.xyz,color.a));
 }

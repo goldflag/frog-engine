@@ -75,7 +75,7 @@ foreach(target world streaming viewer frog)
   endif()
 endforeach()
 set(shader_files sky.vert sky.frag terrain.vert terrain.frag hud.vert hud.frag
-  city.vert mark.vert facade.vert facade.frag grass.vert grass.frag quay.vert quay.frag pedestrian.vert pedestrian.frag foot.vert foot.frag deck.vert vehicle.vert objects.frag tree.vert tree.frag leaves.frag cull.comp compact.comp spectrum.comp ocean.comp vapor.comp clouds.comp cloud_resolve.comp cloud_beams.comp irradiance.comp sky_view.comp atmosphere.comp relief.comp uplift.comp
+  city.vert mark.vert facade.vert facade.frag grass.vert grass.frag quay.vert quay.frag pedestrian.vert pedestrian.frag foot.vert foot.frag deck.vert vehicle.vert objects.frag tree.vert tree.frag leaves.frag cull.comp compact.comp spectrum.comp ocean.comp vapor.comp clouds.comp cloud_resolve.comp cloud_beams.comp irradiance.comp sky_view.comp atmosphere.comp relief.comp uplift.comp aerial.comp
   shore.vert mirror.frag mirror_tree.frag bank.vert bank.frag bank_depth.frag bank_mirror.frag vehicle_blend.frag rain.vert rain.frag lightning.vert lightning.frag spray.vert spray.frag fixture.vert fixture.frag resolve.frag indirect.frag lens.frag halo.frag meter.frag present.frag)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 foreach(name IN LISTS shader_files)

@@ -344,7 +344,7 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
             b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
         if (i == 10 || i == 19 || i == 20 || i == 23 || i == 24 || i == 30 || i == 33)
             b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
-        if(i==7 || i==11 || i==41 || i==42 || i==48 || i==52)b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+        if(i==7 || i==11 || i==41 || i==42 || i==48 || i==52 || i==55)b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
         if (i == 38 || i == 39 || i==43 || i==44 || i==46 || i==49)
             b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         if (i == 53 || i == 58 || i == 59)
@@ -364,7 +364,7 @@ void Gpu::Impl::setup(Terrain terrain, const fs::path& assets) {
     pi.pushConstantRangeCount = 1;
     VK_TRY(vkCreatePipelineLayout(device, &pi, nullptr, &pipelineLayout));
     VkDescriptorPoolSize sizes[] = {{uboType, 7 * inFlight},
-                                    {imageType, 22 * inFlight + 1},
+                                    {imageType, 23 * inFlight + 1},
                                     {storageType, 10 * inFlight},
                                     {textureType, 24 * inFlight},
                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * inFlight + 1},

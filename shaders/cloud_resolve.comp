@@ -5,8 +5,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba16f, binding = 44) uniform image2DArray cloudBuffer;
 layout(binding = 49) uniform texture2DArray previousClouds;
 
-vec4 historyAt(vec2 uv,int layer) {
-    return textureLod(sampler2DArray(previousClouds, repeatLinear), vec3(uv, float(layer)), 0.);
+#include "history_filter.glsl"
+vec4 historyTap(vec2 uv) {
+    return textureLod(sampler2DArray(previousClouds, repeatLinear),vec3(uv,0.),0.);
 }
 
 // Both images are premultiplied by extinction. Reproject to the depth
@@ -17,20 +18,24 @@ void main() {
     ivec2 size = imageSize(cloudBuffer).xy;
     if (any(greaterThanEqual(px, size)))
         return;
-    int stepPx = cloudStride();
-    ivec2 high = (size-1) / stepPx;
-    vec2 pos = vec2(px - cloudOffset()) / float(stepPx);
+    // Only interleaved frames need reconstruction. A fresh sample lands
+    // exactly at a texel centre and keeps its original optical moments.
+    ivec2 high = (size-1) / 2;
+    ivec2 offset = cloudOffset();
+    ivec2 samplePx = min((px/2)*2+offset,size-1);
+    vec2 pos = vec2(px/2) + .5*vec2(px-samplePx);
+    bool fresh = all(equal(px,samplePx));
     ivec2 center = ivec2(floor(pos + .5));
     vec4 lo = vec4(1.e4), hi = vec4(0.);
     vec4 color = vec4(0.), depth = vec4(0.);
     float total = 0.;
-    // A compact footprint in the current raw march. Gaussian weights
-    // favour the fresh ray when one coincides with the output location.
+    // Keep the neighbourhood for clipping even on fresh rays. Only
+    // missing rays need a spatial estimate from adjacent samples.
     for (int i=-1; i<=1; ++i) {
         for (int j=-1; j<=1; ++j) {
             ivec2 q = center + ivec2(i,j);
             vec2 delta = pos - vec2(q);
-            float weight = exp2(-3.98 * dot(delta, delta));
+            float weight = fresh ? float(i == 0 && j == 0) : exp2(-4.85 * dot(delta, delta));
             ivec2 at = clamp(q,ivec2(0),high);
             vec4 radiance = imageLoad(cloudBuffer, ivec3(at,2));
             vec4 distanceKm = imageLoad(cloudBuffer, ivec3(at,3));
@@ -43,7 +48,7 @@ void main() {
     }
     color /= total;
     depth /= total;
-    if (stepPx == 2 && hi.a > .0001) {
+    if (hi.a > .0001) {
         vec2 uv = (vec2(px) + .5) / vec2(size);
         // A ray missing the new edge may still have a valid estimate
         // one pixel away. Use a distant point if all four samples miss.
@@ -53,26 +58,35 @@ void main() {
                         dot(frame.lastZ.xyz, previous));
         vec2 from = .5 + .5 * old.xy / max(.05, old.z);
         if (old.z > .05 && all(lessThan(abs(from-.5), .5-.5/vec2(size)))) {
-            vec4 earlier = historyAt(from,0);
-            vec4 ranges = historyAt(from,1);
+            // The fourth channel stores the same premultiplier as the
+            // radiance layer. Keep it linear for the distance estimate.
+            vec4 ranges = textureLod(sampler2DArray(previousClouds,repeatLinear),vec3(from,1.),0.);
+            float opacity = ranges.w;
             float travel = length(previous);
-            ranges.xyz = max(vec3(0.), ranges.xyz + (.001 * (t-travel)) * earlier.a);
-            bool fresh = all(equal(px & 1,cloudOffset()));
-            float weight = fresh ? .52 : .85;
+            ranges.xyz = max(vec3(0.), ranges.xyz + (.001 * (t-travel)) * opacity);
+            float shift = length((uv-from) * vec2(size));
+            // In motion, give a fresh ray more influence than a spatial
+            // estimate from the other three interleaved positions.
+            float drift = smoothstep(.015,.32,shift);
+            float weight = mix(fresh ? .58 : .962, fresh ? .35 : .991, drift);
             // During a fast crossing, nearly coincident rays can meet
             // different banks. Forget that estimate before it can trail.
-            float shift = length((uv-from) * vec2(size));
-            float error = abs(ranges.y - earlier.a * (.001*t)) / max(.12,earlier.a*.001*t);
-            weight *= 1. - smoothstep(.02,.77,error) * smoothstep(.24,8.,shift);
+            float error = abs(ranges.y - opacity * (.001*t)) / max(.12,opacity*.001*t);
+            float moving = smoothstep(.24,5.,shift);
+            float mismatch = max(smoothstep(.02,.54,error),
+                                 .89*smoothstep(.18,.92,abs(opacity-color.a)));
+            weight *= 1.-moving*mismatch;
             weight *= frame.cloudHistory.w * (1. - .61 * smoothstep(21.,135.,shift));
-            vec4 clipped = clamp(earlier, lo, hi);
-            if (earlier.a < .0001 && clipped.a > .0)
+            vec4 clipped = clamp(cubicHistory(from,vec2(size),.62),lo,hi);
+            if (opacity < .0001 && clipped.a > .0)
                 weight = 0.;
-            ranges *= clipped.a / max(.00001, earlier.a);
+            ranges *= clipped.a / max(.00001, opacity);
             color = mix(color,clipped,weight);
             depth = mix(depth,ranges,weight);
         }
     }
     imageStore(cloudBuffer, ivec3(px,0), color);
-    imageStore(cloudBuffer, ivec3(px,1), depth);
+    // Save the denominator with the moments so the final temporal
+    // resolve can recover distance and opacity in a single filtered tap.
+    imageStore(cloudBuffer, ivec3(px,1), vec4(depth.xyz,color.a));
 }

@@ -111,6 +111,8 @@ VkPipeline Gpu::Impl::makePipeline(int type) {
         depthEntry.constantID = 1;
     if (type == ForestDepth || type == CarsDepth || type==DecksDepth || type==WaterfrontDepth || type==BanksDepth || type==FacadesDepth || type==WalkersDepth || (mirror && type != MirrorLand))
         stages[0].pSpecializationInfo = &depthConstant;
+    if (type == MirrorLamps)
+        stages[1].pSpecializationInfo = &depthConstant;
     if (temporal && !depthOnly && !post && !hud && !mirror && !lamps) {
         depthEntry.constantID = 2;
         stages[1].pSpecializationInfo = &depthConstant;
@@ -209,7 +211,7 @@ void Gpu::Impl::loadPipelines() {
         constexpr const char* compute[]{"cull.comp.spv", "compact.comp.spv", "spectrum.comp.spv",
                                         "ocean.comp.spv", "vapor.comp.spv", "clouds.comp.spv", "cloud_resolve.comp.spv",
                                         "cloud_beams.comp.spv", "irradiance.comp.spv", "sky_view.comp.spv",
-                                        "atmosphere.comp.spv","relief.comp.spv","uplift.comp.spv"};
+                                        "atmosphere.comp.spv","relief.comp.spv","uplift.comp.spv","aerial.comp.spv"};
         static_assert(std::size(compute) == PipelineCount - Cull);
         for (;;) {
             int i = next.fetch_add(1, std::memory_order_relaxed);

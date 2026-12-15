@@ -29,7 +29,7 @@ vec3 reflectedGlazing(vec3 position, vec3 r, vec3 n, float solar, float range, f
     if (skyWeight>.001) {
         float rough = clamp(.014+.008*texel,.014,.114);
         vec3 vault = sky;
-        if (frame.eye.y < 28000.)
+        if (frame.eye.y < skyCeilingMetres)
             vault = skyReflection(r,rough,2.).rgb;
         if (weatherVisibility()>.0 && frame.weather.x>.0) {
             vec3 shift = relativePoint(position);
@@ -41,6 +41,7 @@ vec3 reflectedGlazing(vec3 position, vec3 r, vec3 n, float solar, float range, f
             vault = mix(vault,grey,cover*(1.-smoothstep(.0,.15,r.y)));
             vault = vault*(1.-cloud.a)+cloud.rgb;
         }
+        vault = reflectedFog(vault,r,marineDepth(relativePoint(position).xz,height));
         c = mix(street,vault,skyWeight);
     }
     float strength=1.-smoothstep(250.,1110.,range);

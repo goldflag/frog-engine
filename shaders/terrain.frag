@@ -432,8 +432,8 @@ void main() {
         vec3 albedo=mix(vec3(.096,.088,.074),vec3(.58,.60,.63),snow);
         surface+=localLight(pos,normalize(vec3(h.x,1.,h.y)),ray,wet,.94,albedo);
     }
-    surface = cloudDeck(surface, ray, normal, rangeM);
-    vec3 result = aerialPerspective(surface, ray, rangeM * .001, worldPosition.y * .001, 1.);
+    vec4 banks = orbitalClouds(surface,ray,normal,rangeM,true);
+    vec3 result = clearPerspective(surface, ray, rangeM * .001, worldPosition.y * .001, 1.);
     // Above the troposphere almost all of the optical depth is at the ground
     // end of the path. Integrate the exponential profile there analytically.
     if (frame.eye.y > 18000.) {
@@ -442,6 +442,8 @@ void main() {
         vec3 high = airAt(surface, ray, column, 2., dot(normal, frame.sun.xyz));
         result = mix(result, high, smoothstep(18000., 64000., frame.eye.y));
     }
+    // Clouds are in front of the ground in both atmosphere regimes.
+    result = weatherVolume(result*(1.-banks.a)+banks.rgb,ray,rangeM);
     if (frame.world.w == 1. || frame.world.w == 3.) {
         float level = frame.world.w == 1. ? lodLevel : zoom;
         vec3 tint = .5 + .5 * cos(vec3(0., 2.1, 4.2) + 2.4 * level);

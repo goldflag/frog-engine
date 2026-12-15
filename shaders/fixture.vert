@@ -90,7 +90,7 @@ void roadLamp() {
     vec3 lamp = mix(vec3(1.,.37,.061),vec3(.72,.95,1.),led);
     float dusk = 1.-smoothstep(-.16,.025,frame.sun.y);
     float column = dist * mix(1.,.24,smoothstep(200.,10500.,frame.eye.y));
-    float haze = exp(-column*(.000058+.0015*frame.weather.w));
+    float haze = exp(-column*(.000058+.0015*(frame.weather.w*frame.stream.w)));
     float pixel = 2.*frame.upTan.w*clip.w/frame.viewport.y;
     if (taxi) {
         vec3 color = traits.z==254u ? vec3(.009, .97, .30) : vec3(.014, .143, 1.28);
@@ -136,7 +136,7 @@ void cable(vec3 foot, float height) {
     float side = dot(eye,vec2(-.763,-.646))/max(1.,length(eye));
     float front = smoothstep(-.016,.19,side);
     float dusk = 1.-smoothstep(-.115,.025,frame.sun.y);
-    float fog = exp(-dist*(.00038 + .0011*frame.weather.w));
+    float fog = exp(-dist*(.00038 + .0011*(frame.weather.w*frame.stream.w)));
     float energy = dusk * fog * (1.-smoothstep(4700.,8400.,dist));
     float along = dot(foot.xz,vec2(.646,-.763));
     float ribbon = .60 + .40 * sin(along*.0073 + frame.forwardTime.w*.23);
@@ -211,7 +211,7 @@ void main() {
         uint city = uint(source.w) - 512u;
         lamp = (city == 2u ? 1.28 : 3.87) * tint[city];
         energy *= 1. - smoothstep(2400., 3320., dist);
-        haze = 1. / (1. + dist * (.00023 + .001 * frame.weather.w));
+        haze = 1. / (1. + dist * (.00023 + .001 * (frame.weather.w*frame.stream.w)));
     }
     tint = lamp * haze * energy * (mirrorPass ? 1.18 : 1.);
     gl_Position = clip;

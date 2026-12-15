@@ -84,30 +84,42 @@ vec3 groundBounceAt(vec3 ray, float solar, float eyeHeight) {
     vec3 city = mix(vec3(.056,.038,.024),vec3(.060,.050,.044),weight);
     return city * (emission * sky * dusk);
 }
-// Indirect light persists below the geometric terminator. Looking away
-// from the sun, Earth's blue shadow rises under a pink anti-twilight arc.
-// Both are referenced to the depressed horizon at flight altitude.
+// Indirect light reaches the lower atmosphere after the disc has set.
+// Reference the solar arc and Earth's rising shadow to the depressed
+// horizon. The warm lobe fades before the much broader blue twilight.
 vec3 twilightAirAt(vec3 ray, float sunAngle, float eyeHeight) {
-    float civil = smoothstep(-.223,-.050,sunAngle) * (1. - smoothstep(.0,.174,sunAngle));
+    float dip = sqrt(max(0.,2.*eyeHeight*frame.world.y));
+    float solar = sunAngle + min(.044,.73*dip);
+    float civil = smoothstep(-.229,-.041,solar) * (1. - smoothstep(.015,.210,solar));
     if (civil<=0.)
         return vec3(0.);
-    float elevation = ray.y + sqrt(max(0.,2.*eyeHeight*frame.world.y));
-    float height = 1. - smoothstep(3800.,28500.,eyeHeight);
+    float elevation = ray.y + dip;
     float toward = clamp(.5+.5*dot(ray,frame.sun.xyz),0.,1.);
     float away = 1.-smoothstep(.10,.65,toward);
-    float edge = smoothstep(-.132,-.028,sunAngle);
-    float depression = max(.0,-sunAngle);
-    float shadow = smoothstep(.0,.087,elevation - .68*depression);
-    float rim = (elevation - .074 - .48*depression) / .058;
-    float belt = exp(-.5*rim*rim) * smoothstep(.002,.059,elevation-.44*depression);
-    float sunset = exp(-12.*abs(elevation - .042 - .43*depression));
-    float pink = away * edge * (1.-smoothstep(.012,.105,sunAngle));
-    vec3 indirect = mix(vec3(.055,.082,.149),vec3(.106,.139,.201),edge);
-    indirect *= 1.-.72*smoothstep(.098,.46,elevation);
-    indirect *= mix(vec3(1.),vec3(.34,.29,.36),away*(1.-shadow));
-    vec3 arc = vec3(.247,.106,.037) * (pink*belt);
-    vec3 golden = vec3(.423,.183,.042) * (sunset * toward*toward * edge);
-    return civil * (indirect + golden + arc) * (.31+.69*height);
+    float depression = max(0.,-solar);
+    float shadow = smoothstep(-.012,.071,elevation - .76*depression);
+    float limb = smoothstep(-.14,-.015,solar);
+    float broad = exp(-4.1*max(0.,elevation));
+    vec3 sky = mix(vec3(.041,.065,.127),vec3(.078,.099,.154),limb);
+    sky *= (.16 + .84*broad)*(1.-.78*away*(1.-shadow));
+    // The pink antisolar arc sits just above the blue shadow. On the
+    // other side of the sky, the last grazing paths through illuminated
+    // air turn from amber through vermilion as the sun sinks.
+    float rim = (elevation - .081 - .62*depression) / .064;
+    float pink = exp(-.5*rim*rim)*smoothstep(.003,.065,elevation-.57*depression);
+    pink *= away*limb*(1.-smoothstep(.016,.107,solar));
+    float band = elevation - .048 - .26*depression;
+    float edge = sqrt(band*band+.00034);
+    float glow = exp(-edge*10.) + .48*exp(-edge*27.);
+    float reach = smoothstep(-.156,-.028,solar);
+    float azimuth = toward*toward*toward*toward;
+    float ember = 1.-smoothstep(-.084,.081,solar);
+    vec3 warm = mix(vec3(.51,.190,.032),vec3(.348,.042,.008),ember);
+    vec3 gold = warm * (reach*glow*azimuth*(.21+.79*azimuth));
+    float dust = exp(-6.1*edge) * azimuth * reach;
+    sky *= exp(-dust*vec3(.19,1.14,1.75));
+    vec3 arc = vec3(.214,.064,.023)*pink;
+    return civil * (sky+gold+arc) * (1.-smoothstep(8300.,37000.,eyeHeight));
 }
 vec3 airAt(vec3 surface, vec3 ray, vec2 column, float scatterHeight, float sunAngle) {
     vec3 optical = extinction(column);

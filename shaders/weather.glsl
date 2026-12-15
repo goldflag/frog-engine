@@ -1,22 +1,14 @@
 #ifndef FROG_WEATHER
 #define FROG_WEATHER
 #include "cloud_field.glsl"
+#include "cloud_projection.glsl"
 #include "cirrus.glsl"
 #include "precipitation.glsl"
 
-layout(binding = 45) uniform texture2DArray cloudImage;
+#include "cloud_screen.glsl"
+#include "aerial.glsl"
+#include "night_radiance.glsl"
 
-float weatherJitter() {
-    // Direct MSAA has no history to integrate the eight depth offsets.
-    if (!temporalScene)
-        return .5;
-    // Cycle through the centres of eight depth strata in the same number of
-    // frames as the temporal resolve. Adjacent pixels visit in different order.
-    uvec2 pixel = uvec2(gl_FragCoord.xy);
-    // All eight lanes occur in a 3 x 3 resolve neighbourhood.
-    float lane = float((pixel.x + 3u * pixel.y) & 7u);
-    return fract((lane + .5 + 5. * frame.sampleInfo.w) * .125);
-}
 layout(binding = 47) uniform texture2DArray weatherLight;
 vec4 weatherLighting(vec3 p) {
     return textureLod(sampler2DArray(weatherLight, repeatLinear), p, 0.);
@@ -25,33 +17,78 @@ vec4 weatherLighting(vec3 p) {
 #include "relief.glsl"
 #include "uplift_grid.glsl"
 
+#include "beam_grid.glsl"
+vec4 readBeam(vec3 uv) {
+    return weatherLighting(uv);
+}
+
+// A ground sample can cover several pixels. Longer frozen exposures
+// already integrate a moving lattice. In flight and short exposures,
+// reconstruct a quadratic B-spline with a continuous first derivative.
+// Two equally weighted linear taps per axis give the three weights
+// (1-f)^2/2, 1/2+f*(1-f), f^2/2.
+vec4 groundColumn(vec2 uv, vec2 size) {
+    vec2 edge = .5/size;
+    if (frame.metering.z >= 4.)
+        return weatherLighting(vec3(clamp(uv,edge,1.-edge),7.));
+    vec2 p = uv*size;
+    vec2 f = fract(p);
+    vec2 centre = floor(p)+.5;
+    vec2 a = clamp((centre-(1.-f)*(1.-f))/size,edge,1.-edge);
+    vec2 b = clamp((centre+f*f)/size,edge,1.-edge);
+    return .25*(weatherLighting(vec3(a,7.))+weatherLighting(vec3(b,7.))+
+                weatherLighting(vec3(a.x,b.y,7.))+weatherLighting(vec3(b.x,a.y,7.)));
+}
+
+float groundShadow(vec3 local, float height, float across, float coarse) {
+    float weight = groundBeamWeight();
+    float z = dot(local,frame.forwardTime.xyz);
+    if (weight <= 0. || z <= 0. || height > cloudLimits().x)
+        return coarse;
+    vec2 screen = vec2(dot(local,frame.rightTan.xyz)/frame.rightTan.w,
+                       -dot(local,frame.upTan.xyz)/frame.upTan.w)/z;
+    vec2 size = vec2(textureSize(sampler2DArray(weatherLight,repeatLinear),0).xy);
+    vec2 uv = .5+.5*screen + groundBeamShift()/size;
+    vec4 sun = groundColumn(uv,size);
+    // Only use this estimate for the ground it represents. A mountain
+    // or another surface crossing the same ray uses the world cascades.
+    weight *= smoothstep(.95,1.,sun.a);
+    weight *= 1.-smoothstep(75.,495.,abs(height-sun.z));
+    weight *= 1.-smoothstep(1.,1.04,max(abs(screen.x),abs(screen.y)));
+    return mix(coarse,mix(sun.x,sun.y,across),weight);
+}
 // Surface coordinates are in the camera's east, up, south frame. Undo
 // parallax to find where the sun ray crosses the tangent plane.
 float sunTransmission(vec3 local) {
-    float enabled = weatherVisibility();
-    if (enabled <= 0. || frame.weather.x <= 0. || beamDirection().y < -.075)
+    if (beamDirection().y <= -.075)
         return 1.;
     float y = frame.eye.y + local.y;
     float height = y + .5 * frame.world.y * dot(local.xz, local.xz);
+    float mist = exp(-marineDepth(local.xz,height)/max(.084,beamDirection().y));
+    float enabled = weatherVisibility();
+    if (enabled <= 0. || frame.weather.x <= 0.)
+        return mist;
     vec2 limits=cloudLimits();
     float h=(height-limits.x)/max(1.,limits.y-limits.x);
     if (h >= 1.)
-        return 1.;
-    vec2 uv = .5 + (local.xz - beamDirection().xz * (y / max(.079,beamDirection().y))) / lightMapSpan;
-    float radius = max(abs(uv.x-.5),abs(uv.y-.5));
+        return mist;
+    vec2 point = local.xz - beamDirection().xz * (y / max(.079,beamDirection().y));
+    float radius = max(abs(point.x),abs(point.y));
     float expected = 1. - smoothstep(.06,.91,frame.weather.x);
     float beam = mix(expected,1.,smoothstep(.26,.94,h));
-    if (radius < .49) {
-        vec4 light = weatherLighting(vec3(uv,0.));
+    if (radius < .49*outerBeamSpan) {
+        vec4 light = beamColumn(point,radius);
         float u = 1. + max(0.,h) * 3.;
         if (h < 0. && hasScud())
             u = smoothstep(frame.scud.y,frame.scud.y + frame.scud.z,height);
         int n = min(3,int(floor(u)));
         float second = n == 3 ? 1. : light[n+1];
         float direct = mix(light[n],second,u-float(n));
-        beam = mix(direct,beam,smoothstep(.35,.49,radius));
+        beam = mix(direct,beam,smoothstep(.30*outerBeamSpan,.49*outerBeamSpan,radius));
     }
-    return mix(1.,beam,enabled);
+    float across = hasScud() ? smoothstep(frame.scud.y,frame.scud.y+frame.scud.z,height) : 1.;
+    beam = groundShadow(local,height,across,beam);
+    return mist * mix(1.,beam,enabled * cloudReach(length(local)));
 }
 
 float weatherShadow(vec3 local) {
@@ -89,7 +126,7 @@ vec3 cloudFill(float heightM,vec2 offset) {
     // Reproject the compact lobe with receiver height, just as in the
     // direct column. Broad side illumination changes more gradually.
     vec2 shift=beamDirection().xz*(max(.0,heightM)/max(.22,beamDirection().y));
-    vec2 p=(offset-.62*shift)/lightMapSpan;
+    vec2 p=(offset-.62*shift+beamPhase(lightMapSpan))/lightMapSpan;
     float edge=1.-smoothstep(.32,.49,max(abs(p.x),abs(p.y)));
     if(edge*under<=0.) return vec3(0.);
     vec2 uv=vec2(.75,.25)+.5*p;
@@ -132,13 +169,6 @@ vec4 skyReflection(vec3 ray,float roughness, float layer) {
     return mix(lower,upper,fract(level));
 }
 
-// Both radiance and distances are stored premultiplied by opacity. A
-// bilinear tap on a thin edge must not move a far cloud to the camera.
-vec4 cloudFetch(vec2 uv, int layer) {
-    vec2 edge = .5 / vec2(textureSize(sampler2DArray(cloudImage, repeatLinear), 0).xy);
-    return textureLod(sampler2DArray(cloudImage, repeatLinear),
-                      vec3(clamp(uv, edge, 1. - edge), float(layer)), 0.);
-}
 vec3 cloudLayer(vec3 light, vec3 ray, float limit, float enabled, out float contact) {
     contact = limit;
     float bottom=cloudLimits().x;
@@ -149,92 +179,39 @@ vec3 cloudLayer(vec3 light, vec3 ray, float limit, float enabled, out float cont
     vec2 chord = layerChord(ray.y, limit, vec2(bottom, top));
     if (chord.y - chord.x < 1.)
         return light;
-    vec2 uv = (gl_FragCoord.xy - frame.sampleInfo.xy) / frame.viewport.xy;
-    vec4 cloud = cloudFetch(uv, 0);
+    vec3 depths;
+    vec4 cloud = visibleCloud(limit,depths);
     if (cloud.a < .0001)
         return light;
-    vec3 depths = cloudFetch(uv, 1).xyz * (1000. / cloud.a);
-    float ratio = smoothstep(depths.x, max(depths.x + 1., depths.z), limit);
-    float visible = mix(smoothstep(depths.x, max(depths.x+1.,depths.y), limit),
-                        ratio, .64);
-    // The march stops at about one percent transmission. Continue this
-    // shoulder to opacity for the direct solar beam behind an opaque bank.
-    float stop = smoothstep(.958,.987,cloud.a);
-    float opacity = mix(cloud.a, 1., stop) * enabled * visible;
+    float opacity = cloud.a * enabled;
     surfaceFraction *= 1. - opacity;
-    contact = mix(min(limit, cloudRange), min(depths.y, limit), smoothstep(.24, .88, opacity));
-    return light * (1. - opacity) + cloud.rgb * (enabled * visible);
+    contact = mix(min(limit, cloudRange()), min(depths.y, limit), smoothstep(.24, .88, opacity));
+    return light * (1. - opacity) + cloud.rgb * enabled;
 }
 
-// Integrate the occlusion of the forward-scattered solar lobe between the
-// camera and cloud base. Each sample on that segment projects along the sun
-// to the same cloud field as the ground shadows. Dense stratus has no gaps.
-vec3 shafts(vec3 light, vec3 ray, float limit) {
-    float solar = frame.sun.y;
-    float height = (hasScud() ? frame.scud.y : frame.weather.y) - frame.eye.y;
-    float t = min(min(limit, 18000.), height / max(ray.y, .01));
-    float facing = dot(frame.sun.xyz, ray);
-    if (height < 10. || t < 650. || solar < .015 || solar > .75 || facing < .62 || frame.weather.x < .15 ||
-        frame.weather.x > .83)
-        return light;
-    float shadow = 0.;
-    float jitter = weatherJitter();
-    for (int i = 0; i < 6; ++i) {
-        float u = (float(i) + jitter) * (1. / 6.);
-        shadow += 1. - sunTransmission(ray * (u * t));
+// Estimate the ground emission under the visible part of the bank, not
+// under the camera. At night a harbour can be dark between two bright
+// shores. Thick fog selects the near side of the interval, while a thin
+// layer admits light from the full column.
+vec3 mistGlow(vec3 ray, float contact, float marine, float haze) {
+    float dusk = 1. - smoothstep(-.15,.05,frame.sun.y);
+    if (dusk <= 0. || haze <= .0001)
+        return vec3(0.);
+    float broad = min(5400.,contact * .4);
+    float light = urbanEmission(ray,broad,1.);
+    if (marine > 0.) {
+        vec2 band = layerChord(ray.y,contact,vec2(-3.,155.));
+        if (band.y > band.x) {
+            float t = mix(band.x,band.y,.52/(1.+.21*haze));
+            vec2 angle = angularDelta(groundNormal(ray.xz*t));
+            float local = localRadiance(urbanEmission(ray,t,0.),angle,450.+.067*t);
+            float lit = 1.-exp(-.71*local);
+            light = mix(light,.12*light+1.72*lit,marine);
+        }
     }
-    float forward = smoothstep(.62, .98, facing);
-    float weight = smoothstep(.015, .08, solar) * (1. - smoothstep(.50, .75, solar)) *
-                   smoothstep(650., 4800., t) * smoothstep(.15, .37, frame.weather.x) *
-                   (1. - smoothstep(.63, .83, frame.weather.x)) * smoothstep(10., 140., height);
-    float mist = 1. - exp(-t * .000055);
-    return light * (1. - (.77 * shadow / 6.) * weight * mist * forward);
+    return vec3(.034,.021,.012) * (light*dusk);
 }
-// Wind drags a dense, shallow layer of moisture under a variable inversion.
-// The chord terminates at the nearest visible surface, so a mountain or a
-// bridge tower can break through while the road below disappears.
-vec2 fogBank(vec3 ray, float limit, float sigma) {
-    // Include the full crest relief and the 33 m soft edge above it.
-    vec2 chord = layerChord(ray.y, limit, vec2(-5., 200.));
-    if (chord.y <= chord.x)
-        return vec2(0., 1.);
-    CloudField field = cloudField();
-    vec3 axis = field.eastUpSouth * ray;
-    float curve = (.5 * frame.world.y) * (1. - ray.y * ray.y);
-    // Keep several samples across the shallow sheet even from a high eye.
-    float growth = .17 * min(1., 300. / max(300., frame.eye.y));
-    WeatherMarch march = startMarch(chord, max(0., frame.eye.y - 200.), 30., growth);
-    float jitter = .5 + .22 * (weatherJitter() - .5);
-    float optical = 0.;
-    float light = 0.;
-    float trans = 1.;
-    for (int i = 0; i < 40; ++i) {
-        vec2 interval = nextInterval(march, chord);
-        float width = max(0., interval.y - interval.x);
-        float t = interval.x + jitter * width;
-        float h = frame.eye.y + t * (ray.y + curve * t);
-        vec3 delta = axis * t + field.eastUpSouth[1] * frame.eye.y;
-        vec2 p = field.pattern + cellPattern(delta - h * field.eastUpSouth[1]);
-        float coast = textureLod(rockMap, p * 5., 0.).r;
-        float roll = textureLod(rockMap, p * 23., 0.).r;
-        float detail = 1. - smoothstep(160., 960., width);
-        float crest = mix(.52, cellular((field.origin + delta) * (1. / 2048.)), .45 + .55 * detail);
-        float water = smoothstep(.34, .77, .46 * coast + .36 * roll + .18 * crest);
-        float ripple = textureLod(rockMap, p.yx * vec2(-58., 64.), 0.).r;
-        float top = 4. + 114. * water + 54. * (crest - .45) + 34. * detail * (ripple - .5);
-        float fog = (.09 + 2.35 * water) * smoothstep(-33., 30., top - h);
-        float depth = fog * sigma * width;
-        optical += depth;
-        float filtered = trans * exp(-depth);
-        float vertical = fog * max(0., top - h) / max(.26, frame.sun.y);
-        float rim = exp(-.021 * vertical);
-        light += (trans - filtered) * (.22 + .97 * rim + .33 * (crest - .42));
-        trans = filtered;
-        if (trans < .007 || interval.y >= chord.y)
-            break;
-    }
-    return vec2(optical, light / max(1. - trans, .00001));
-}
+
 vec3 weatherVolume(vec3 light, vec3 ray, float limit) {
     surfaceFraction = 1.;
     float original = dot(light, photopic);
@@ -245,14 +222,18 @@ vec3 weatherVolume(vec3 light, vec3 ray, float limit) {
         return light;
     float enabled = weatherVisibility();
     float contact = limit;
+    float marine = marineLayer();
+    vec2 column = vec2(0.);
     if (enabled > .0 && frame.weather.x > .0) {
         light = cloudLayer(light, ray, limit, enabled, contact);
-        light = mix(light, shafts(light, ray, contact), enabled);
+        if (airWeight() > .0 && marine <= 0.) {
+            column = airColumn(ray, contact);
+            light = shafts(light, ray, column);
+        }
     }
     if (fog > 0.) {
         // Integrate an exponential marine layer in closed form. The small
         // slope limit is the horizontal optical path at the eye altitude.
-        float marine = marineLayer();
         float invDepth = mix(.00085, .0034, marine);
         float end = min(contact, 55000.);
         float a = max(0., frame.eye.y) * invDepth;
@@ -261,6 +242,10 @@ vec3 weatherVolume(vec3 light, vec3 ray, float limit) {
         float mass = end * (abs(b - a) < .001 ? exp(-a) : (exp(-a) - exp(-b)) / (b - a));
         float wet = weatherRain();
         float haze = mass * .001 * fog * strength * (1. - .45 * wet);
+        if (wet > 0. && column.x > 0.) {
+            float rain = smoothstep(.0,.53,wet) * airWeight() * smoothstep(.0,.11,column.x);
+            haze = mix(haze, .41*haze + column.x*fog*strength*1.02,rain);
+        }
         float deck = smoothstep(.53,.90,frame.weather.x);
         vec3 mist = surfaceSky(.0)*vec3(1.33,1.13,1.);
         mist += beamLight(.25) * (.22*(1.-deck));
@@ -269,6 +254,13 @@ vec3 weatherVolume(vec3 light, vec3 ray, float limit) {
         // deck discount and cannot be used a second time at the horizon.
         float diffuse = dot(skyAt(frame.sun.y),vec3(.2126,.7152,.0722));
         vec3 rainy = vec3(.88,.972,1.08) * (diffuse * (.83-.28*wet));
+        if (wet > 0. && column.x > 0.) {
+            float direct = min(1.,column.y/max(.01,column.x));
+            // Use the illuminated fraction of the rain integral at
+            // this depth. A nearby wall or a shadow breaks the arc.
+            vec3 phase = vec3(.85,.93,1.)*.132 + rainbowPhase(ray);
+            rainy += phase * beamLight(.38) * direct;
+        }
         mist = mix(mist*(1.-.14*deck),rainy,wet);
         // Humid upslope air scatters light before reaching saturation.
         // The field shares the anchored terrain lattice used by the
@@ -288,19 +280,13 @@ vec3 weatherVolume(vec3 light, vec3 ray, float limit) {
             haze+=scatter;
         }
         if (marine > 0.) {
-            float residual = haze * (1. - .985 * marine);
-            vec2 bank = fogBank(ray, contact, .0021 * fog * marine * strength);
+            float residual = haze * (1. - .935 * marine);
+            vec2 bank = airColumn(ray, contact);
             haze = residual + bank.x;
             float weight = bank.x / max(.001, haze);
-            float forward = max(0., dot(ray, frame.sun.xyz));
-            mist = mix(mist, skyAt(frame.sun.y) * vec3(1.04, .99, 1.02) +
-                       beamLight(.16) * (.090 + .12 * pow(forward, 7.)), marine);
-            mist *= mix(1., bank.y, weight);
+            mist = mix(mist, fogLight(ray,mix(.50,bank.y,weight)),marine);
         }
-        if (frame.sun.y < .08) {
-            float urban = textureLod(earthPhoto, frame.globe.zw, 1.).a;
-            mist += urban * vec3(.034, .017, .012) * (1. - smoothstep(-.15, .08, frame.sun.y));
-        }
+        mist += mistGlow(ray,contact,marine,haze);
         float transmission = exp(-haze);
         surfaceFraction *= transmission;
         light = mix(mist, light, transmission);
